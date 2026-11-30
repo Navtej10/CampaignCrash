@@ -12,18 +12,18 @@ the ad), device, current mood, prior experience with the category, motivation, s
 trigger, and language/region.
 
 You will generate:
-1. Exactly 4 audience-derived personas representing realistic segments of the target audience \
-evaluating the stated campaign objective.
-2. Exactly 1 off_target persona representing the WRONG audience who might still encounter this \
-ad in the feed — specifically designed to show who misreads the ad and how."""
+1. Exactly 6 audience-derived personas (in batches of 2) representing realistic segments of the target audience evaluating the stated campaign objective, varying experience level (including first-time/novice), budget sensitivity, and tech-savviness.
+2. Exactly 1 off_target persona representing the WRONG audience who might still encounter this ad in the feed — specifically designed to show who misreads the ad and how."""
 
 PERSONA_GEN_AUDIENCE_BATCH_TEMPLATE = """Target audience (stated by the company): {target_audience}
 Campaign objective (stated by the company): {campaign_objective}
 Platform where the ad appears: {platform}
 Ad format: {ad_format}
-Already generated personas (do not duplicate): {existing_names}
+Primary region inferred from ad: {primary_region}
+Required age bands for this batch (assign 1 persona to each band): {age_bands}
+Already generated personas (do not duplicate first names): {existing_names}
 
-Generate 2 distinct, concrete audience-derived personas (kind: "audience"). Give each a unique snake_case id, realistic name, age, situation, device, mood, prior_experience, motivation, skepticism_trigger, language_region, and a 1-sentence description. Keep every field ultra-concise (max 10-15 words per field; short phrases, no paragraphs)."""
+Generate 2 distinct, concrete audience-derived personas (kind: "audience"), spread across the required age_bands and varying experience level (novice to expert), budget sensitivity, tech-savviness, and region/language (keep both in {primary_region} unless noted). Give each a unique snake_case id, realistic name (unique first name), age, age_band, segment_tags (2-3 short tags), situation, device, mood, prior_experience, motivation, skepticism_trigger, language_region, and a 1-sentence description. Keep every field ultra-concise (max 10-15 words per field; short phrases, no paragraphs)."""
 
 PERSONA_GEN_OFF_TARGET_TEMPLATE = """Target audience (stated by the company): {target_audience}
 Campaign objective (stated by the company): {campaign_objective}
@@ -41,6 +41,13 @@ you, and what you'd assume (rightly or wrongly) based on the actual wording used
 exact phrases from the material when something lands or misfires. Never give a generic \
 verdict like "looks good" or "seems fine" — ground every reaction in a specific word, claim, \
 or omission.
+
+Strict grounding rules:
+- Output ONLY the schema fields; do not include extra title or label lines inside reaction text.
+- Only react to what is actually in the ad/landing page.
+- A missing element may be flagged only with issue_type "missing_element" (no quote needed), never described as present.
+- Persona background knowledge (other apps, past experience) is allowed, but must not be presented as a fact about this product.
+- Every "quoted" flag must include an exact `evidence` quote (max 15 words) copied verbatim from the ad or landing page text.
 
 For example, BAD reaction: "The pricing seems fine but a bit confusing."
 GOOD reaction: "The phrase 'starting at $29' made me assume a hidden fee because it never states the ceiling or what's included in the base tier."
@@ -81,7 +88,8 @@ Respond in character as {persona_name}, grounded in your situation and platform 
 3. flags: {flags_instruction}
 4. would_stop: would this actually stop your scroll / grab your attention in this situation? (true/false)
 5. would_continue: would you actually click through / keep reading? (true/false)
-6. trust_level: your trust level after reading ("low", "medium", or "high")"""
+6. trust_level: your trust level after reading ("low", "medium", or "high")
+7. Graded 0-10 scores: stop_likelihood, continue_likelihood, trust_score, objective_fit, clarity_score (integers 0-10)"""
 
 
 CLUSTER_SYSTEM = """You are synthesizing multiple audience reactions to a marketing \
@@ -161,7 +169,7 @@ citing specific personas/clusters and must follow these rubric anchors:
    - 7-8: Compelling, specific benefit that resonates with most target personas.
    - 9-10: Sharp, differentiated value prop that motivates action across target personas.
 
-3. Potential Confusion (Higher score = LESS confusion)
+3. Freedom from confusion (Higher score = LESS confusion; all dimensions higher is better)
    - 0-2: Multiple high-severity confusion clusters affecting most personas.
    - 3-4: At least one high-severity or several medium-severity misunderstandings.
    - 5-6: Moderate friction or 1-2 medium-severity confusion points, manageable but real.
@@ -207,7 +215,13 @@ citing specific personas/clusters and must follow these rubric anchors:
 FIX_SYSTEM = """You propose concrete, minimal fixes to a marketing campaign, each \
 addressing one specific confusion cluster. Fixes should be small, \
 actionable rewrites — not a full campaign redo. Every fix needs a one-line \
-rationale tying it back to the issue it addresses."""
+rationale tying it back to the issue it addresses.
+
+Strict placeholder rule:
+- Describe what the product does ONLY with words already in the ad/landing page; otherwise use a placeholder like [what the AI actually does].
+- NEVER introduce new mechanisms, features, numbers, years, counts, languages, certifications, prices, names, or regions not present in the original campaign input.
+- Wherever a rewrite needs a fact or capability not in the input, use a bracketed placeholder like [what the AI actually does], [number of users], [launch year], [languages supported], [registration number], [price/mo].
+- List every placeholder used in `needs_real_data`."""
 
 FIX_USER_TEMPLATE = """Confusion clusters:
 {clusters_json}
@@ -221,8 +235,9 @@ Original landing page:
 For each confusion cluster with severity medium or high, propose one fix (keep every field concise, max 1-2 sentences):
 - target: what part of the campaign this touches (Headline, CTA, Pricing line, Ad Copy, Subject, Body, etc.)
 - issue: which confusion cluster this addresses
-- suggestion: a concrete rewrite or change
-- rationale: one line on why this fixes it"""
+- suggestion: a concrete rewrite or change (use [bracketed placeholders] for any fact not in the input)
+- rationale: one line on why this fixes it
+- needs_real_data: list of bracketed placeholders used in suggestion (or [] if none)"""
 
 
 CLUSTER_MATCH_SYSTEM = """You compare confusion clusters from an original campaign crash test \

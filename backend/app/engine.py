@@ -1,14 +1,18 @@
 import asyncio
 import json
+import logging
+import re
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app import prompts
 from app.config import GROQ_API_KEY, CAMPAIGNCRASH_MODEL, MOCK_MODE
 from app.models import (
+    AgeGroupBreakdown,
     CampaignInput,
     ClusterChange,
     ConfusionCluster,
@@ -20,6 +24,7 @@ from app.models import (
     HeadlineMetrics,
     Persona,
     PersonaReaction,
+    ReactionFlag,
     RetestDelta,
     RetestResult,
     ScoreDelta,
@@ -28,8 +33,14 @@ from app.models import (
 from app.personas import (
     FIXED_CONTRAST_PERSONAS,
     PLATFORM_CONTEXT,
+    age_band_midpoint,
     build_language_lens_persona,
+    derive_age_bands,
+    ensure_unique_persona_identities,
+    infer_primary_region,
 )
+
+logger = logging.getLogger(__name__)
 
 if not MOCK_MODE:
     import groq
@@ -86,13 +97,26 @@ class GeneratedOffTargetResult(BaseModel):
     off_target_persona: Persona = Field(..., description="Exactly 1 off-target persona")
 
 
+class ReactionFlagInput(BaseModel):
+    issue: str = Field(..., description="Specific issue this persona noticed")
+    issue_type: Literal["quoted", "missing_element"] = Field(
+        default="quoted", description="quoted | missing_element"
+    )
+    evidence: str = Field(default="", description="Exact quote (max 15 words) from ad/landing page, or '' if missing_element")
+
+
 class ReactionResult(BaseModel):
     first_read: str = Field(..., description="What this persona thinks the ad/page is offering, in their own words")
     reaction: str = Field(..., description="In-character reaction, written as a quote")
-    flags: list[str] = Field(default_factory=list, description="Specific issues this persona noticed")
+    flags: list[ReactionFlagInput] = Field(default_factory=list, description="Specific issues with issue_type and evidence")
     would_stop: bool = Field(..., description="Would this stop the scroll / grab attention?")
     would_continue: bool = Field(..., description="Would this persona keep reading / click through?")
     trust_level: str = Field(..., description="low | medium | high")
+    stop_likelihood: int = Field(default=5, ge=0, le=10, description="0-10 likelihood to stop scrolling")
+    continue_likelihood: int = Field(default=5, ge=0, le=10, description="0-10 likelihood to click/continue")
+    trust_score: int = Field(default=5, ge=0, le=10, description="0-10 trust score")
+    objective_fit: int = Field(default=5, ge=0, le=10, description="0-10 fit for stated campaign objective")
+    clarity_score: int = Field(default=5, ge=0, le=10, description="0-10 message clarity score")
     would_open: bool | None = Field(default=None, description="For emails only: would you open this based on subject/preview?")
     search_competitor_note: str | None = Field(default=None, description="For search ads only: how it compares to competitors")
 
@@ -229,23 +253,97 @@ def _call_tool(
 # Stage 1: Persona generation
 # ---------------------------------------------------------------------------
 
-def generate_personas(campaign: CampaignInput) -> list[Persona]:
-    """Generate 4 audience-derived personas + 1 off_target + fixed contrast personas."""
+def _extract_campaign_text(campaign: CampaignInput) -> str:
+    """Collect all human-readable text from advertisement_content and landing_page."""
+    parts: list[str] = []
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, str):
+            if val and val != "[ATTACHED_IMAGE]":
+                parts.append(val)
+        elif isinstance(val, list):
+            for item in val:
+                _collect(item)
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                if k in ("image", "images", "image_media_type"):
+                    continue
+                _collect(v)
+
+    _collect(campaign.advertisement_content)
+    if campaign.landing_page:
+        parts.append(campaign.landing_page)
+    return " ".join(parts)
+
+
+def _persona_matches_region(language_region: str | None, primary_region: str) -> bool:
+    if not language_region:
+        return True
+    lr = language_region.lower()
+    region_keywords: dict[str, tuple[str, ...]] = {
+        "US": ("us", "u.s.", "united states", "american", "general", "english"),
+        "India": ("india", "indian", "hindi", "bengali", "tamil", "mumbai", "bangalore"),
+        "UK": ("uk", "u.k.", "british", "england", "london"),
+        "Europe": ("eu", "europe", "german", "french", "spanish", "dutch", "italian"),
+        "Canada": ("canada", "canadian", "toronto", "vancouver"),
+    }
+    kws = region_keywords.get(primary_region, (primary_region.lower(),))
+    return any(k in lr for k in kws)
+
+
+def _enforce_region_policy(
+    audience_personas: list[Persona],
+    primary_region: str,
+) -> list[Persona]:
+    """Allow at most 1 audience persona from a different region, tagged with region_note."""
+    out: list[Persona] = []
+    foreign_used = False
+    for p in audience_personas:
+        if _persona_matches_region(p.language_region, primary_region):
+            out.append(p)
+        elif not foreign_used:
+            foreign_used = True
+            note = p.region_note or f"Different region ({p.language_region}) vs primary {primary_region}"
+            out.append(p.model_copy(update={"region_note": note}))
+        else:
+            out.append(p.model_copy(update={"language_region": f"English ({primary_region})", "region_note": None}))
+    return out
+
+
+def generate_personas_with_meta(campaign: CampaignInput) -> tuple[list[Persona], str | None, list[str]]:
+    """Generate 6 audience-derived personas + 1 off_target + 3 contrast personas, plus assumptions."""
     audience_text = (campaign.target_audience or "").strip()
+    ad_text = _extract_campaign_text(campaign)
+    age_bands, audience_assumption = derive_age_bands(
+        audience_text, ad_text=ad_text, objective=campaign.campaign_objective
+    )
+    primary_region, region_assumption = infer_primary_region(ad_text, audience_text)
+    assumptions: list[str] = [region_assumption]
+    if audience_assumption:
+        assumptions.append(audience_assumption)
+
     if not audience_text:
         audience_text = "General digital consumers evaluating an online product or service"
 
+    if len(age_bands) == 3:
+        assigned_bands = [age_bands[i // 2] for i in range(6)]
+    else:
+        assigned_bands = [age_bands[i % len(age_bands)] for i in range(6)]
+
     if MOCK_MODE:
-        roster = _mock_generate_personas(audience_text, campaign)
+        roster = _mock_generate_personas(audience_text, campaign, assigned_bands, primary_region)
     else:
         audience_personas: list[Persona] = []
-        for batch_idx in range(2):
+        for batch_idx in range(3):
             existing_names = ", ".join(p.name for p in audience_personas) or "none yet"
+            batch_bands = assigned_bands[batch_idx * 2 : batch_idx * 2 + 2]
             user = prompts.PERSONA_GEN_AUDIENCE_BATCH_TEMPLATE.format(
                 target_audience=audience_text,
                 campaign_objective=campaign.campaign_objective,
                 platform=campaign.platform,
                 ad_format=campaign.ad_format,
+                primary_region=primary_region,
+                age_bands=", ".join(batch_bands),
                 existing_names=existing_names,
             )
             data = _call_tool(
@@ -259,7 +357,14 @@ def generate_personas(campaign: CampaignInput) -> list[Persona]:
                 p_copy = dict(p)
                 p_copy["kind"] = "audience"
                 p_copy.setdefault("id", f"audience_{batch_idx * 2 + idx + 1}")
+                target_band = batch_bands[idx % len(batch_bands)]
+                if not p_copy.get("age_band"):
+                    p_copy["age_band"] = target_band
+                if not p_copy.get("age"):
+                    p_copy["age"] = age_band_midpoint(p_copy["age_band"])
                 audience_personas.append(Persona(**p_copy))
+
+        audience_personas = _enforce_region_policy(audience_personas, primary_region)
 
         off_target_user = prompts.PERSONA_GEN_OFF_TARGET_TEMPLATE.format(
             target_audience=audience_text,
@@ -282,11 +387,19 @@ def generate_personas(campaign: CampaignInput) -> list[Persona]:
         contrast = list(FIXED_CONTRAST_PERSONAS) + [build_language_lens_persona(audience_text)]
         roster = audience_personas + contrast + [off_target_persona]
 
+    roster = ensure_unique_persona_identities(roster)
+
     if campaign.persona_ids:
         wanted = set(campaign.persona_ids)
         filtered = [p for p in roster if p.id in wanted]
         if filtered:
-            return filtered
+            return filtered, audience_assumption, assumptions
+    return roster, audience_assumption, assumptions
+
+
+def generate_personas(campaign: CampaignInput) -> list[Persona]:
+    """Generate 6 audience-derived personas + 1 off_target + 3 contrast personas."""
+    roster, _, _ = generate_personas_with_meta(campaign)
     return roster
 
 
@@ -420,6 +533,125 @@ def _build_reaction_prompt(campaign: CampaignInput, persona: Persona, ad_text: s
     )
 
 
+def _normalize_ws(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip().lower()
+
+
+_STOPWORDS = {
+    "about", "above", "after", "again", "against", "because", "before", "being", "below",
+    "between", "both", "could", "does", "doing", "down", "during", "each", "from", "further",
+    "have", "having", "here", "hers", "herself", "himself", "into", "itself", "just", "more",
+    "most", "myself", "once", "only", "other", "ours", "ourselves", "over", "same", "should",
+    "some", "such", "than", "that", "their", "theirs", "them", "themselves", "then", "there",
+    "these", "they", "this", "those", "through", "under", "until", "very", "what", "when",
+    "where", "which", "while", "whom", "will", "with", "would", "your", "yours", "yourself",
+}
+
+
+def _significant_tokens(text: str) -> set[str]:
+    tokens = re.findall(r"[a-z0-9]{4,}", (text or "").lower())
+    return {t for t in tokens if t not in _STOPWORDS}
+
+
+def _strip_stray_label_lines(text: str) -> str:
+    """Remove stray title/label lines (e.g. 'Competitor Comparison: Finley') from reaction text."""
+    lines = (text or "").splitlines()
+    cleaned: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if re.match(
+            r"^(competitor comparison|first read|reaction|summary|verdict|note|title)\s*:\s*\S+.*$",
+            stripped,
+            re.IGNORECASE,
+        ):
+            # If the label has actual sentence content after ':', strip only the prefix if long, or drop short title lines
+            after = stripped.split(":", 1)[1].strip()
+            if len(after.split()) <= 4:
+                continue
+            cleaned.append(after)
+        else:
+            cleaned.append(line)
+    return "\n".join(cleaned).strip()
+
+
+def verify_reaction_flags(
+    raw_flags: list[Any],
+    campaign: CampaignInput,
+    persona_id: str = "",
+) -> tuple[list[str], list[ReactionFlag], int]:
+    """Verify each flag against campaign text:
+    - missing_element: no quote required, kept as verified.
+    - quoted: requires evidence in campaign text AND >=1 shared non-stopword token (len>=4)
+      between issue and evidence; otherwise marked unverified (dropped if other verified flags exist,
+      or kept as single unverified flag).
+    """
+    campaign_norm = _normalize_ws(_extract_campaign_text(campaign))
+    verified: list[ReactionFlag] = []
+    unverified_candidates: list[ReactionFlag] = []
+
+    for item in raw_flags:
+        if isinstance(item, ReactionFlag):
+            issue = item.issue.strip()
+            issue_type = item.issue_type
+            evidence = item.evidence.strip()
+        elif isinstance(item, dict):
+            issue = str(item.get("issue", "")).strip()
+            raw_type = str(item.get("issue_type", "quoted")).strip().lower()
+            issue_type = "missing_element" if raw_type == "missing_element" else "quoted"
+            evidence = str(item.get("evidence", "")).strip()
+        else:
+            issue = str(item).strip()
+            issue_type = "missing_element" if issue.lower().startswith("missing") else "quoted"
+            evidence = ""
+        if not issue:
+            continue
+
+        if issue_type == "missing_element":
+            verified.append(
+                ReactionFlag(issue=issue, issue_type="missing_element", evidence="", unverified=False)
+            )
+            continue
+
+        words = evidence.split()
+        if len(words) > 15:
+            evidence = " ".join(words[:15])
+
+        ev_norm = _normalize_ws(evidence)
+        in_campaign = bool(campaign_norm and ev_norm and ev_norm in campaign_norm)
+        shared_token = bool(_significant_tokens(issue) & _significant_tokens(evidence))
+
+        if in_campaign and shared_token:
+            verified.append(
+                ReactionFlag(issue=issue, issue_type="quoted", evidence=evidence, unverified=False)
+            )
+        else:
+            unverified_candidates.append(
+                ReactionFlag(issue=issue, issue_type="quoted", evidence=evidence, unverified=True)
+            )
+
+    dropped_count = 0
+    if verified:
+        kept = verified
+        dropped_count = len(unverified_candidates)
+    elif unverified_candidates:
+        kept = [unverified_candidates[0]]
+        dropped_count = len(unverified_candidates) - 1
+    else:
+        kept = []
+
+    if dropped_count:
+        logger.debug("Dropped %d unverified reaction flag(s) for persona %s", dropped_count, persona_id)
+
+    return [f.issue for f in kept], kept, dropped_count
+
+
+def _clamp_0_10(val: Any, default: int = 5) -> int:
+    try:
+        return max(0, min(10, int(round(float(val)))))
+    except (TypeError, ValueError):
+        return default
+
+
 def _react_single_persona(campaign: CampaignInput, persona: Persona, sys_prompt: str, ad_text: str) -> PersonaReaction:
     text_prompt = _build_reaction_prompt(campaign, persona, ad_text)
     user = _build_user_message(campaign, text_prompt)
@@ -427,16 +659,26 @@ def _react_single_persona(campaign: CampaignInput, persona: Persona, sys_prompt:
     trust = str(data.get("trust_level", "medium")).lower()
     if trust not in ("low", "medium", "high"):
         trust = "medium"
+    flags_str, flag_details, _ = verify_reaction_flags(data.get("flags", []), campaign, persona_id=persona.id)
+    would_stop = bool(data.get("would_stop", False))
+    would_continue = bool(data.get("would_continue", False))
+    trust_fallback = {"low": 2, "medium": 5, "high": 8}[trust]
     return PersonaReaction(
         persona_id=persona.id,
         persona_name=persona.name,
         kind=persona.kind,
-        first_read=data["first_read"],
-        reaction=data["reaction"],
-        flags=data.get("flags", []),
-        would_stop=bool(data.get("would_stop", False)),
-        would_continue=bool(data.get("would_continue", False)),
+        first_read=_strip_stray_label_lines(data["first_read"]),
+        reaction=_strip_stray_label_lines(data["reaction"]),
+        flags=flags_str,
+        flag_details=flag_details,
+        would_stop=would_stop,
+        would_continue=would_continue,
         trust_level=trust,  # type: ignore[arg-type]
+        stop_likelihood=_clamp_0_10(data.get("stop_likelihood"), 8 if would_stop else 3),
+        continue_likelihood=_clamp_0_10(data.get("continue_likelihood"), 8 if would_continue else 3),
+        trust_score=_clamp_0_10(data.get("trust_score"), trust_fallback),
+        objective_fit=_clamp_0_10(data.get("objective_fit"), 7 if would_continue else 4),
+        clarity_score=_clamp_0_10(data.get("clarity_score"), 6),
         would_open=data.get("would_open"),
         search_competitor_note=data.get("search_competitor_note"),
     )
@@ -495,12 +737,28 @@ def identify_strengths(reactions: list[PersonaReaction]) -> list[StrengthPoint]:
 # Stage 4: Deterministic Headline Metrics + Anchored Scoring (low temp)
 # ---------------------------------------------------------------------------
 
-def compute_headline_metrics(reactions: list[PersonaReaction]) -> HeadlineMetrics:
-    total = len(reactions)
-    stop_count = sum(1 for r in reactions if r.would_stop)
-    continue_count = sum(1 for r in reactions if r.would_continue)
+def _audience_only_reactions(
+    reactions: list[PersonaReaction],
+    personas: list[Persona] | None = None,
+) -> list[PersonaReaction]:
+    """Return reactions belonging to personas with kind == 'audience'."""
+    kind_by_id = {p.id: p.kind for p in (personas or [])}
+    return [
+        r for r in reactions
+        if (r.kind or kind_by_id.get(r.persona_id)) == "audience"
+    ]
+
+
+def compute_headline_metrics(
+    reactions: list[PersonaReaction],
+    personas: list[Persona] | None = None,
+) -> HeadlineMetrics:
+    audience_reactions = _audience_only_reactions(reactions, personas)
+    total = len(audience_reactions)
+    stop_count = sum(1 for r in audience_reactions if r.would_stop)
+    continue_count = sum(1 for r in audience_reactions if r.would_continue)
     trust_dist = {"low": 0, "medium": 0, "high": 0}
-    for r in reactions:
+    for r in audience_reactions:
         if r.trust_level in trust_dist:
             trust_dist[r.trust_level] += 1
 
@@ -518,11 +776,109 @@ def compute_headline_metrics(reactions: list[PersonaReaction]) -> HeadlineMetric
     )
 
 
+CODE_COMPUTED_DIMENSIONS = (
+    "Message Clarity",
+    "Freedom from confusion",
+    "Attention",
+    "Objective Fit",
+    "Trust",
+)
+
+
+def compute_dimension_means(reactions: list[PersonaReaction]) -> dict[str, float]:
+    """Single source of truth for overall and per-band dimension means (rounded to 1 decimal)."""
+    if not reactions:
+        return {}
+    n = len(reactions)
+    trust_fallback = {"low": 2.0, "medium": 5.0, "high": 8.0}
+
+    stop_vals = [
+        float(r.stop_likelihood) if r.stop_likelihood is not None else (8.0 if r.would_stop else 3.0)
+        for r in reactions
+    ]
+    trust_vals = [
+        float(r.trust_score) if r.trust_score is not None else trust_fallback.get(r.trust_level, 5.0)
+        for r in reactions
+    ]
+    obj_vals = [
+        float(r.objective_fit) if r.objective_fit is not None else (8.0 if r.would_continue else 3.0)
+        for r in reactions
+    ]
+    clarity_vals = [
+        float(r.clarity_score) if r.clarity_score is not None else 6.0
+        for r in reactions
+    ]
+    confusion_vals = [
+        max(0.0, min(10.0, c - 1.0 * len(r.flags)))
+        for r, c in zip(reactions, clarity_vals)
+    ]
+
+    return {
+        "Attention": round(sum(stop_vals) / n, 1),
+        "Trust": round(sum(trust_vals) / n, 1),
+        "Objective Fit": round(sum(obj_vals) / n, 1),
+        "Message Clarity": round(sum(clarity_vals) / n, 1),
+        "Freedom from confusion": round(sum(confusion_vals) / n, 1),
+    }
+
+
+def compute_age_group_breakdown(
+    personas: list[Persona],
+    reactions: list[PersonaReaction],
+    clusters: list[ConfusionCluster] | None = None,
+) -> list[AgeGroupBreakdown]:
+    """Compute deterministic per-age-band counts and dimension means for audience personas."""
+    reaction_by_id = {r.persona_id: r for r in reactions}
+    cluster_by_persona: dict[str, list[str]] = {}
+    for c in (clusters or []):
+        for pid in c.raised_by:
+            cluster_by_persona.setdefault(pid, []).append(c.label)
+
+    groups: dict[str, list[Persona]] = {}
+    for p in personas:
+        if p.kind != "audience":
+            continue
+        band = p.age_band or (f"{p.age}" if p.age else "Unspecified")
+        groups.setdefault(band, []).append(p)
+
+    out: list[AgeGroupBreakdown] = []
+    for band, members in groups.items():
+        band_reactions = [reaction_by_id[m.id] for m in members if m.id in reaction_by_id]
+        n = len(band_reactions) or len(members)
+        stop_count = sum(1 for r in band_reactions if r.would_stop)
+        continue_count = sum(1 for r in band_reactions if r.would_continue)
+
+        objections: Counter[str] = Counter()
+        for m in members:
+            for lbl in cluster_by_persona.get(m.id, []):
+                objections[lbl] += 1
+        if not objections:
+            for r in band_reactions:
+                for f in r.flags:
+                    objections[f] += 1
+        top_objection = objections.most_common(1)[0][0] if objections else None
+
+        mean_scores = compute_dimension_means(band_reactions)
+
+        out.append(
+            AgeGroupBreakdown(
+                age_band=band,
+                persona_count=n,
+                stop_count=stop_count,
+                continue_count=continue_count,
+                top_objection=top_objection,
+                mean_scores=mean_scores,
+            )
+        )
+    return out
+
+
 def score_dimensions(
     reactions: list[PersonaReaction],
     clusters: list[ConfusionCluster],
     campaign_objective: str = "",
 ) -> list[DimensionScore]:
+    code_means = compute_dimension_means(reactions)
     if MOCK_MODE:
         return _mock_scores(reactions, clusters, campaign_objective)
 
@@ -539,16 +895,148 @@ def score_dimensions(
         max_tokens=700,
         temperature=0.1,
     )
-    return [DimensionScore(**s) for s in data.get("scores", [])]
+    raw_scores = [DimensionScore(**s) for s in data.get("scores", [])]
+    out: list[DimensionScore] = []
+    seen_dims: set[str] = set()
+    for s in raw_scores:
+        seen_dims.add(s.dimension)
+        if s.dimension in code_means:
+            out.append(s.model_copy(update={"score": code_means[s.dimension]}))
+        else:
+            out.append(s)
+    for dim, val in code_means.items():
+        if dim not in seen_dims:
+            out.append(
+                DimensionScore(
+                    dimension=dim,
+                    score=val,
+                    reason="Computed as mean of audience persona ratings.",
+                )
+            )
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Stage 5: Fix Suggestions
 # ---------------------------------------------------------------------------
 
+_COMMON_CAPS_ALLOWLIST = {
+    "I", "A", "An", "The", "And", "Or", "But", "For", "Nor", "On", "At", "To", "From", "By", "In",
+    "Of", "With", "No", "Yes", "Not", "All", "Any", "More", "Less", "New", "Free", "Get", "Start",
+    "Try", "Join", "Sign", "Learn", "Click", "Book", "Save", "See", "View", "Read", "Watch",
+    "Buy", "Shop", "Order", "Claim", "Open", "Keep", "Use", "Make", "Find", "Build", "Grow",
+    "CTA", "URL", "FAQ", "AI", "API", "ROI", "B2B", "B2C", "SaaS", "USD", "EUR", "GBP", "INR",
+    "PDF", "TV", "SMS", "VIP", "OK",
+}
+
+
+_CAPABILITY_TERMS = {
+    "automate", "automates", "automated", "automation", "sync", "syncs", "synced",
+    "encrypt", "encrypts", "encrypted", "encryption", "integrate", "integrates", "integration",
+    "track", "tracks", "tracking", "analyze", "analyzes", "analytics", "rebalance", "rebalances",
+    "backtest", "backtesting", "hedge", "hedging", "audit", "audited", "certified", "certification",
+    "guarantee", "guarantees", "guaranteed", "warranty", "refund", "webhook", "webhooks",
+    "dashboard", "algorithm", "algorithms", "encryption", "compliance", "fdic", "sebi", "soc2",
+    "iso", "hipaa", "gdpr", "ml", "ai", "bot", "autopilot", "blockchain", "crypto",
+}
+
+
+def _word_in_origin(word_lower: str, orig_words_lower: set[str]) -> bool:
+    if word_lower in orig_words_lower:
+        return True
+    stem = word_lower.rstrip("s").rstrip("ed").rstrip("ing")
+    if len(stem) >= 4 and any(ow.startswith(stem) for ow in orig_words_lower):
+        return True
+    return False
+
+
+def sanitize_fix_suggestions(
+    fixes: list[FixSuggestion],
+    campaign: CampaignInput,
+) -> list[FixSuggestion]:
+    """Scan each rewrite outside [brackets] for ungrounded digits, years, capitalized proper nouns,
+    and product-capability verbs/nouns not present in the original campaign text.
+    Replaces offending tokens with bracketed placeholders and records all placeholders in needs_real_data.
+    """
+    orig_text = _extract_campaign_text(campaign)
+    orig_lower = orig_text.lower()
+    orig_words = set(re.findall(r"[A-Za-z0-9]+", orig_text))
+    orig_words_lower = {w.lower() for w in orig_words}
+
+    sanitized: list[FixSuggestion] = []
+    for fix in fixes:
+        placeholders: list[str] = list(fix.needs_real_data or [])
+        parts = re.split(r"(\[[^\]]+\])", fix.suggestion)
+        out_parts: list[str] = []
+
+        for part in parts:
+            if not part:
+                continue
+            if part.startswith("[") and part.endswith("]"):
+                if part not in placeholders:
+                    placeholders.append(part)
+                out_parts.append(part)
+                continue
+
+            # Replace ungrounded prices/percentages/years/numbers
+            def _replace_num(match: re.Match[str]) -> str:
+                tok = match.group(0)
+                if tok.lower() in orig_lower or tok.strip("$€£%,.") in orig_words_lower:
+                    return tok
+                if tok.startswith(("$", "€", "£")):
+                    ph = "[price]"
+                elif tok.endswith("%"):
+                    ph = "[percentage]"
+                elif re.fullmatch(r"(19|20)\d{2}", tok):
+                    ph = "[year]"
+                else:
+                    ph = "[number]"
+                if ph not in placeholders:
+                    placeholders.append(ph)
+                return ph
+
+            part_nums = re.sub(r"[$€£]?\d[\d,]*(?:\.\d+)?%?", _replace_num, part)
+
+            # Replace ungrounded product-capability verbs/nouns
+            def _replace_capability(match: re.Match[str]) -> str:
+                word = match.group(0)
+                if word.lower() in _CAPABILITY_TERMS and not _word_in_origin(word.lower(), orig_words_lower):
+                    ph = "[product capability]"
+                    if ph not in placeholders:
+                        placeholders.append(ph)
+                    return ph
+                return word
+
+            part_caps = re.sub(r"\b[A-Za-z]{2,}\b", _replace_capability, part_nums)
+
+            # Replace ungrounded capitalized proper nouns (not sentence-initial)
+            def _replace_proper(match: re.Match[str]) -> str:
+                word = match.group(0)
+                start = match.start()
+                prefix = part_caps[:start]
+                is_sentence_start = not prefix.strip() or bool(re.search(r"[.!?:\n]\s*$", prefix))
+                if is_sentence_start:
+                    return word
+                if word in _COMMON_CAPS_ALLOWLIST or word in orig_words or word.lower() in orig_words_lower:
+                    return word
+                ph = "[name/brand]"
+                if ph not in placeholders:
+                    placeholders.append(ph)
+                return ph
+
+            part_clean = re.sub(r"\b[A-Z][a-zA-Z0-9]{2,}\b", _replace_proper, part_caps)
+            out_parts.append(part_clean)
+
+        deduped = list(dict.fromkeys(placeholders))
+        sanitized.append(
+            fix.model_copy(update={"suggestion": "".join(out_parts), "needs_real_data": deduped})
+        )
+    return sanitized
+
+
 def suggest_fixes(campaign: CampaignInput, clusters: list[ConfusionCluster]) -> list[FixSuggestion]:
     if MOCK_MODE:
-        return _mock_fixes(clusters)
+        return sanitize_fix_suggestions(_mock_fixes(clusters), campaign)
 
     relevant = [c for c in clusters if c.severity in ("medium", "high")]
     if not relevant:
@@ -561,24 +1049,64 @@ def suggest_fixes(campaign: CampaignInput, clusters: list[ConfusionCluster]) -> 
         landing_page=campaign.landing_page or "(No landing page)",
     )
     data = _call_tool(prompts.FIX_SYSTEM, user, FixesResult.model_json_schema(), "fixes_result", max_tokens=700)
-    return [FixSuggestion(**f) for f in data.get("fixes", [])]
+    raw_fixes = [FixSuggestion(**f) for f in data.get("fixes", [])]
+    return sanitize_fix_suggestions(raw_fixes, campaign)
 
 
 # ---------------------------------------------------------------------------
 # Pipeline Orchestrators
 # ---------------------------------------------------------------------------
 
-def _build_summary(clusters: list[ConfusionCluster]) -> str:
+def _build_summary(
+    clusters: list[ConfusionCluster],
+    reactions: list[PersonaReaction] | None = None,
+    personas: list[Persona] | None = None,
+) -> str:
     high_severity = [c for c in clusters if c.severity in ("medium", "high")]
-    return (
+    cluster_sentence = (
         f"{len(high_severity)} part{'s' if len(high_severity) != 1 else ''} "
         f"of the campaign may be misunderstood."
         if high_severity
         else "No major misunderstandings surfaced across personas."
     )
+    parts = [cluster_sentence]
+
+    if reactions is not None:
+        audience_reactions = _audience_only_reactions(reactions, personas)
+        if audience_reactions:
+            metrics = compute_headline_metrics(audience_reactions, personas)
+            td = metrics.trust_distribution
+            parts.append(
+                f"Audience attention & trust: {metrics.stop_count} of {metrics.total_personas} would stop, "
+                f"{metrics.continue_count} of {metrics.total_personas} would continue "
+                f"({td.get('high', 0)} high, {td.get('medium', 0)} medium, {td.get('low', 0)} low trust)."
+            )
+
+        kind_by_id = {p.id: p.kind for p in (personas or [])}
+        off_target_reactions = [
+            r for r in reactions
+            if (r.kind or kind_by_id.get(r.persona_id)) == "off_target"
+        ]
+        for ot in off_target_reactions:
+            if ot.would_continue:
+                parts.append(
+                    f"Off-target check: {ot.persona_name} engaged (targeting warning)."
+                )
+            else:
+                parts.append(
+                    f"Off-target check: {ot.persona_name} bounced (correctly filtered out)."
+                )
+
+    return " ".join(parts)
 
 
-def _run_evaluation_with_personas(campaign: CampaignInput, personas: list[Persona], run_id: str) -> CrashTestResult:
+def _run_evaluation_with_personas(
+    campaign: CampaignInput,
+    personas: list[Persona],
+    run_id: str,
+    audience_assumption: str | None = None,
+    assumptions: list[str] | None = None,
+) -> CrashTestResult:
     reactions = generate_reactions(campaign, personas)
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_clusters = pool.submit(cluster_confusion, reactions)
@@ -586,10 +1114,12 @@ def _run_evaluation_with_personas(campaign: CampaignInput, personas: list[Person
         clusters, disagreements = f_clusters.result()
         strengths = f_strengths.result()
 
-    headline_metrics = compute_headline_metrics(reactions)
-    scores = score_dimensions(reactions, clusters, campaign.campaign_objective)
+    audience_reactions = _audience_only_reactions(reactions, personas) or reactions
+    headline_metrics = compute_headline_metrics(reactions, personas)
+    age_group_breakdown = compute_age_group_breakdown(personas, reactions, clusters)
+    scores = score_dimensions(audience_reactions, clusters, campaign.campaign_objective)
     fixes = suggest_fixes(campaign, clusters)
-    summary = _build_summary(clusters)
+    summary = _build_summary(clusters, reactions, personas)
 
     return CrashTestResult(
         run_id=run_id,
@@ -602,13 +1132,22 @@ def _run_evaluation_with_personas(campaign: CampaignInput, personas: list[Person
         scores=scores,
         fixes=fixes,
         summary=summary,
+        age_group_breakdown=age_group_breakdown,
+        audience_assumption=audience_assumption,
+        assumptions=assumptions or [],
     )
 
 
 def run_crash_test(campaign: CampaignInput) -> CrashTestResult:
     run_id = str(uuid.uuid4())
-    personas = generate_personas(campaign)
-    result = _run_evaluation_with_personas(campaign, personas, run_id)
+    personas, audience_assumption, assumptions = generate_personas_with_meta(campaign)
+    result = _run_evaluation_with_personas(
+        campaign,
+        personas,
+        run_id,
+        audience_assumption=audience_assumption,
+        assumptions=assumptions,
+    )
     save_run(run_id, personas, campaign, result)
     return result
 
@@ -624,6 +1163,8 @@ async def _stream_analysis_stages(
     campaign: CampaignInput,
     personas: list[Persona],
     reactions: list[PersonaReaction],
+    audience_assumption: str | None = None,
+    assumptions: list[str] | None = None,
 ):
     clusters: list[ConfusionCluster] = []
     disagreements: list[DisagreementPoint] = []
@@ -663,11 +1204,21 @@ async def _stream_analysis_stages(
         strengths = strengths_res
         yield {"type": "strengths", "data": {"strengths": [s.model_dump() for s in strengths]}}
 
-    headline_metrics = compute_headline_metrics(reactions)
-    yield {"type": "headline", "data": {"headline_metrics": headline_metrics.model_dump()}}
+    headline_metrics = compute_headline_metrics(reactions, personas)
+    age_group_breakdown = compute_age_group_breakdown(personas, reactions, clusters)
+    yield {
+        "type": "headline",
+        "data": {
+            "headline_metrics": headline_metrics.model_dump(),
+            "age_group_breakdown": [b.model_dump() for b in age_group_breakdown],
+            "audience_assumption": audience_assumption,
+            "assumptions": assumptions or [],
+        },
+    }
 
+    audience_reactions = _audience_only_reactions(reactions, personas) or reactions
     try:
-        scores = await asyncio.to_thread(score_dimensions, reactions, clusters, campaign.campaign_objective)
+        scores = await asyncio.to_thread(score_dimensions, audience_reactions, clusters, campaign.campaign_objective)
         yield {"type": "scores", "data": {"scores": [s.model_dump() for s in scores]}}
     except Exception as exc:
         yield {
@@ -686,7 +1237,7 @@ async def _stream_analysis_stages(
             "message": _format_stage_error(exc),
         }
 
-    summary = _build_summary(clusters)
+    summary = _build_summary(clusters, reactions, personas)
     result = CrashTestResult(
         run_id=run_id,
         personas=personas,
@@ -698,6 +1249,9 @@ async def _stream_analysis_stages(
         scores=scores,
         fixes=fixes,
         summary=summary,
+        age_group_breakdown=age_group_breakdown,
+        audience_assumption=audience_assumption,
+        assumptions=assumptions or [],
     )
     save_run(run_id, personas, campaign, result, reactions=reactions)
     yield {"type": "done", "data": {"summary": summary, "run_id": run_id}}
@@ -705,7 +1259,7 @@ async def _stream_analysis_stages(
 
 async def run_crash_test_stream(campaign: CampaignInput):
     run_id = str(uuid.uuid4())
-    personas = await asyncio.to_thread(generate_personas, campaign)
+    personas, audience_assumption, assumptions = await asyncio.to_thread(generate_personas_with_meta, campaign)
     for p in personas:
         yield {"type": "persona", "data": p.model_dump()}
         if MOCK_MODE:
@@ -719,7 +1273,14 @@ async def run_crash_test_stream(campaign: CampaignInput):
     # Persist reactions immediately so analysis can be retried if any later stage fails.
     save_run(run_id, personas, campaign, result=None, reactions=reactions)
 
-    async for event in _stream_analysis_stages(run_id, campaign, personas, reactions):
+    async for event in _stream_analysis_stages(
+        run_id,
+        campaign,
+        personas,
+        reactions,
+        audience_assumption=audience_assumption,
+        assumptions=assumptions,
+    ):
         yield event
 
 
@@ -733,8 +1294,17 @@ async def retry_analysis_stream(run_id: str):
     reactions: list[PersonaReaction] = entry.get("reactions") or (
         entry["result"].reactions if entry.get("result") else []
     )
+    audience_assumption = entry["result"].audience_assumption if entry.get("result") else None
+    assumptions = entry["result"].assumptions if entry.get("result") else []
 
-    async for event in _stream_analysis_stages(run_id, campaign, personas, reactions):
+    async for event in _stream_analysis_stages(
+        run_id,
+        campaign,
+        personas,
+        reactions,
+        audience_assumption=audience_assumption,
+        assumptions=assumptions,
+    ):
         yield event
 
 
@@ -772,7 +1342,13 @@ def retest_campaign(run_id: str, revised_input: CampaignInput) -> RetestResult:
     personas: list[Persona] = entry["personas"]
     before_result: CrashTestResult = entry["result"]
 
-    after_result = _run_evaluation_with_personas(revised_input, personas, run_id)
+    after_result = _run_evaluation_with_personas(
+        revised_input,
+        personas,
+        run_id,
+        audience_assumption=before_result.audience_assumption,
+        assumptions=before_result.assumptions,
+    )
 
     before_scores_map = {s.dimension: s.score for s in before_result.scores}
     score_deltas = [
@@ -780,14 +1356,14 @@ def retest_campaign(run_id: str, revised_input: CampaignInput) -> RetestResult:
             dimension=s.dimension,
             before=before_scores_map.get(s.dimension, s.score),
             after=s.score,
-            change=s.score - before_scores_map.get(s.dimension, s.score),
+            change=round(s.score - before_scores_map.get(s.dimension, s.score), 1),
             reason_after=s.reason,
         )
         for s in after_result.scores
     ]
 
-    bh = before_result.headline_metrics or compute_headline_metrics(before_result.reactions)
-    ah = after_result.headline_metrics or compute_headline_metrics(after_result.reactions)
+    bh = before_result.headline_metrics or compute_headline_metrics(before_result.reactions, personas)
+    ah = after_result.headline_metrics or compute_headline_metrics(after_result.reactions, personas)
     headline_delta = HeadlineDelta(
         stop_rate_before=bh.stop_rate,
         stop_rate_after=ah.stop_rate,
@@ -814,63 +1390,110 @@ def retest_campaign(run_id: str, revised_input: CampaignInput) -> RetestResult:
 # Mock mode
 # ---------------------------------------------------------------------------
 
-def _mock_generate_personas(audience_text: str, campaign: CampaignInput) -> list[Persona]:
+def _mock_generate_personas(
+    audience_text: str,
+    campaign: CampaignInput,
+    assigned_bands: list[str] | None = None,
+    primary_region: str = "US",
+) -> list[Persona]:
+    bands = assigned_bands or ["24-27", "24-27", "28-31", "28-31", "32-35", "32-35"]
     audience_personas = [
         Persona(
             id="audience_maya",
             name="Maya Chen",
             kind="audience",
-            description=f"Target buyer ({audience_text}) evaluating practical fit and time savings.",
-            age=32,
+            description=f"First-time/novice buyer ({audience_text}) needing plain language and clear pricing.",
+            age=age_band_midpoint(bands[0]),
+            age_band=bands[0],
+            segment_tags=["Novice", "Budget-conscious", "Mobile-first"],
             situation=f"Scrolling {campaign.platform.replace('_', ' ')} during a 5-minute coffee break",
             device="iPhone 15",
             mood="Curious, time-pressed",
-            prior_experience="Tried 2 similar tools last year",
+            prior_experience="None with this category; first-time evaluator",
             motivation=f"Achieve: {campaign.campaign_objective or 'solve workflow friction'}",
-            skepticism_trigger="Vague promises without concrete proof or setup time",
-            language_region="English (US)",
+            skepticism_trigger="Vague promises without concrete proof or upfront price",
+            language_region=f"English ({primary_region})",
         ),
         Persona(
             id="audience_david",
             name="David Okafor",
             kind="audience",
             description=f"Decision-maker in ({audience_text}) looking for clear ROI before clicking.",
-            age=41,
+            age=age_band_midpoint(bands[1]),
+            age_band=bands[1],
+            segment_tags=["Experienced", "ROI-focused", "Desktop"],
             situation=f"Checking {campaign.platform.replace('_', ' ')} between meetings",
             device="MacBook Pro",
             mood="Analytical, focused",
             prior_experience="Currently paying for an older category tool",
             motivation="Reduce wasted spend and get clear outcomes",
             skepticism_trigger="Missing pricing or unclear target fit",
-            language_region="English (UK/Global)",
+            language_region=f"English ({primary_region})",
         ),
         Persona(
             id="audience_sofia",
             name="Sofia Alvarez",
             kind="audience",
             description=f"Hands-on practitioner in ({audience_text}) who wants immediate clarity.",
-            age=26,
+            age=age_band_midpoint(bands[2]),
+            age_band=bands[2],
+            segment_tags=["Mid-experience", "Low-patience", "Android"],
             situation="Browsing on the train home after work",
             device="Android phone",
             mood="Tired, impatient with fluff",
             prior_experience="Follows category creators but rarely clicks ads",
             motivation="Spot something genuinely useful in under 3 seconds",
             skepticism_trigger="Generic buzzwords and stock-sounding claims",
-            language_region="English / Spanish bilingual (US)",
+            language_region=f"English / Spanish bilingual ({primary_region})",
         ),
         Persona(
             id="audience_liam",
             name="Liam Patel",
             kind="audience",
             description=f"Early adopter in ({audience_text}) comparing modern alternatives.",
-            age=29,
+            age=age_band_midpoint(bands[3]),
+            age_band=bands[3],
+            segment_tags=["Tech-savvy", "Detail-oriented", "Premium-tolerant"],
             situation="Late-night browsing while researching solutions",
             device="iPad / Mobile",
             mood="Exploratory, detail-oriented",
             prior_experience="Reads reviews and landing pages closely",
             motivation="Verify whether the offer actually matches the headline",
             skepticism_trigger="Headline-to-landing-page mismatch",
-            language_region="English (Canada)",
+            language_region=f"English ({primary_region})",
+        ),
+        Persona(
+            id="audience_priya",
+            name="Priya Nair",
+            kind="audience",
+            description=f"Value-focused buyer in ({audience_text}) comparing free vs paid options.",
+            age=age_band_midpoint(bands[4]),
+            age_band=bands[4],
+            segment_tags=["Price-sensitive", "Low-tech", "Mobile"],
+            situation="Checking feed on lunch break",
+            device="Mid-range Android",
+            mood="Guarded, cost-conscious",
+            prior_experience="Burned by hidden subscription fees before",
+            motivation="Know total cost upfront before investing time",
+            skepticism_trigger="Missing price or 'free' without clear terms",
+            language_region=f"English ({primary_region})",
+        ),
+        Persona(
+            id="audience_oliver",
+            name="Oliver Bennett",
+            kind="audience",
+            description=f"Cross-market reader in ({audience_text}) checking regional availability.",
+            age=age_band_midpoint(bands[5]),
+            age_band=bands[5],
+            segment_tags=["Cross-region", "Tech-savvy", "Desktop"],
+            region_note=f"Different region (UK) vs primary {primary_region}",
+            situation="Browsing at work between tasks",
+            device="Windows laptop",
+            mood="Pragmatic, skeptical of regional fit",
+            prior_experience="Uses similar tools locally",
+            motivation="Confirm whether it works in their region and currency",
+            skepticism_trigger="Missing regional availability or currency clarity",
+            language_region="English (UK)",
         ),
     ]
     off_target = Persona(
@@ -882,16 +1505,26 @@ def _mock_generate_personas(audience_text: str, campaign: CampaignInput) -> list
             "reads the copy literally with zero category context."
         ),
         age=68,
+        age_band="65+",
+        segment_tags=["Off-target", "Low-tech"],
         situation="Scrolling feed in the evening while watching TV",
         device="iPad",
         mood="Relaxed, easily confused by tech/insider phrasing",
         prior_experience="None in this category",
         motivation="Only clicks if it clearly explains what it is in plain English",
         skepticism_trigger="Insider jargon or unclear who this is even for",
-        language_region="English (US)",
+        language_region=f"English ({primary_region})",
     )
     contrast = list(FIXED_CONTRAST_PERSONAS) + [build_language_lens_persona(audience_text)]
     return audience_personas + contrast + [off_target]
+
+
+def _pick_mock_evidence(campaign: CampaignInput) -> str:
+    text = _extract_campaign_text(campaign).strip()
+    if not text:
+        return ""
+    words = text.split()
+    return " ".join(words[: min(6, len(words))])
 
 
 def _mock_reactions(campaign: CampaignInput, personas: list[Persona]) -> list[PersonaReaction]:
@@ -900,55 +1533,77 @@ def _mock_reactions(campaign: CampaignInput, personas: list[Persona]) -> list[Pe
     ad_str = json.dumps(campaign.advertisement_content).lower()
     has_price = "$" in ad_str or "free" in ad_str or "price" in ad_str
     has_proof = any(ch.isdigit() for ch in ad_str)
+    snippet = _pick_mock_evidence(campaign)
+    snippet_token = next((w for w in re.findall(r"[a-zA-Z]{4,}", snippet)), "product")
 
     for i, p in enumerate(personas):
-        flags = []
+        raw_flags: list[dict[str, str]] = []
         would_stop = i % 2 == 0 or p.kind == "audience"
         would_continue = p.kind == "audience" and (i % 3 != 2)
         trust_level: str = "high" if (p.kind == "audience" and has_proof) else "medium"
+        stop_likelihood = 7 if would_stop else 3
+        continue_likelihood = 7 if would_continue else 3
+        trust_score = 7 if trust_level == "high" else 5
+        objective_fit = 7 if would_continue else 4
+        clarity_score = 7 if p.kind == "audience" else 5
 
-        if p.id == "price_sensitive" and not has_price:
-            reaction_text = f"On {campaign.platform}, I looked for the price immediately and didn't see one—makes me assume it's expensive."
-            flags = ["Missing upfront pricing triggers fee skepticism"]
-            would_continue = False
-            trust_level = "low"
-        elif p.id == "claim_skeptic" and not has_proof:
+        if p.id == "claim_skeptic" and not has_proof:
             reaction_text = "Lots of broad promises without concrete numbers or methodology—why should I believe this works?"
-            flags = ["Unverified claim lacks specific proof or numbers"]
+            raw_flags = [{"issue": "Missing verifiable proof or numbers", "issue_type": "missing_element", "evidence": ""}]
             would_continue = False
             trust_level = "low"
+            trust_score, continue_likelihood, objective_fit = 3, 2, 3
         elif p.id == "competitor_loyalist":
             reaction_text = "I already use a tool for this; the ad doesn't explain why switching is worth the hassle."
-            flags = ["Unclear differentiation vs existing alternatives"]
+            raw_flags = [{"issue": "Missing differentiation vs existing alternatives", "issue_type": "missing_element", "evidence": ""}]
             would_continue = False
             trust_level = "medium"
+            trust_score, continue_likelihood, objective_fit = 5, 3, 4
         elif p.kind == "off_target":
             reaction_text = "I'm not sure who this is for—the phrasing feels aimed at insiders and doesn't explain the basics."
-            flags = ["Off-target audience misreads core offer"]
+            raw_flags = [{"issue": f"Unclear {snippet_token} target fit", "issue_type": "quoted", "evidence": snippet}]
             would_stop = False
             would_continue = False
             trust_level = "low"
+            stop_likelihood, continue_likelihood, trust_score, objective_fit, clarity_score = 2, 1, 3, 2, 3
         elif campaign.ad_format == "email":
             reaction_text = "The subject caught my eye in my inbox, though the body needs a clearer next step."
-            flags = ["CTA in email body could be sharper"]
+            raw_flags = [{"issue": "Missing clear CTA in email body", "issue_type": "missing_element", "evidence": ""}]
         elif campaign.ad_format == "video":
             reaction_text = "Watched muted in feed—first 3 seconds hook okay, captions carry the message."
-            flags = ["Passed muted viewing assessment"]
+            raw_flags = [{"issue": f"Check {snippet_token} pacing in captions", "issue_type": "quoted", "evidence": snippet}]
         else:
-            reaction_text = f"In {campaign.platform.replace('_', ' ')}, the main hook lands, though { 'the landing page needs tighter alignment' if has_lp else 'I want clearer proof before clicking'}."
-            flags = ["Landing page mismatch" if has_lp else "Wants clearer next-step detail"]
+            if not has_price and i % 2 == 1:
+                raw_flags = [{"issue": "Missing upfront pricing", "issue_type": "missing_element", "evidence": ""}]
+                trust_score = 4
+            else:
+                raw_flags = [{"issue": f"Wants clearer {snippet_token} proof", "issue_type": "quoted", "evidence": snippet}]
+            reaction_text = f"In {campaign.platform.replace('_', ' ')}, the main hook lands, though {'the landing page needs tighter alignment' if has_lp else 'I want clearer proof before clicking'}."
+            if p.kind == "audience":
+                stop_likelihood = max(4, min(9, 8 - (i % 3)))
+                continue_likelihood = max(3, min(9, 7 - (i % 4)))
+                trust_score = max(3, min(9, (8 if has_proof else 6) - (i % 3)))
+                objective_fit = max(3, min(9, 7 - (i % 3)))
+                clarity_score = max(4, min(9, 8 - (i % 3)))
 
+        flags_str, flag_details, _ = verify_reaction_flags(raw_flags, campaign, persona_id=p.id)
         out.append(
             PersonaReaction(
                 persona_id=p.id,
                 persona_name=p.name,
                 kind=p.kind,
                 first_read=f"Interprets {campaign.ad_format} on {campaign.platform} as an offer for {campaign.campaign_objective or 'this product'}.",
-                reaction=reaction_text,
-                flags=flags,
+                reaction=_strip_stray_label_lines(reaction_text),
+                flags=flags_str,
+                flag_details=flag_details,
                 would_stop=would_stop,
                 would_continue=would_continue,
                 trust_level=trust_level,  # type: ignore[arg-type]
+                stop_likelihood=stop_likelihood,
+                continue_likelihood=continue_likelihood,
+                trust_score=trust_score,
+                objective_fit=objective_fit,
+                clarity_score=clarity_score,
                 would_open=(i % 2 == 0) if campaign.ad_format == "email" else None,
                 search_competitor_note="Needs stronger numeric differentiation vs top 3 search results." if campaign.ad_format == "search_ad" else None,
             )
@@ -1004,17 +1659,17 @@ def _mock_scores(
     clusters: list[ConfusionCluster],
     campaign_objective: str = "",
 ) -> list[DimensionScore]:
-    has_high = any(c.severity == "high" for c in clusters)
+    means = compute_dimension_means(reactions)
     obj_label = campaign_objective or "stated objective"
     return [
-        DimensionScore(dimension="Message Clarity", score=7, reason="Target personas grasped the core offer, though off-target readers missed context."),
-        DimensionScore(dimension="Value Proposition", score=6, reason="Benefit is clear to Maya Chen, but Competitor loyalist sees weak differentiation."),
-        DimensionScore(dimension="Potential Confusion", score=4 if has_high else 7, reason="High-severity pricing ambiguity flagged by Price-sensitive buyer."),
-        DimensionScore(dimension="Accessibility", score=7, reason="First-time customer followed the main point; Language lens wants simpler phrasing."),
-        DimensionScore(dimension="Claim Evidence", score=4, reason="Claim skeptic flagged missing numbers or verifiable proof."),
-        DimensionScore(dimension="Attention", score=6, reason="Stops target personas in-feed, though off-target and skeptical readers scroll past."),
-        DimensionScore(dimension="Objective Fit", score=6, reason=f"Supports '{obj_label}' directionally, but missing CTA/proof weakens conversion."),
-        DimensionScore(dimension="Trust", score=5, reason="Mixed trust: audience personas are open, while Price-sensitive and Claim skeptic report low trust."),
+        DimensionScore(dimension="Message Clarity", score=means.get("Message Clarity", 6.0), reason="Mean of audience persona clarity ratings."),
+        DimensionScore(dimension="Value Proposition", score=6.0, reason="Benefit is clear to Maya Chen, though differentiation could be sharper."),
+        DimensionScore(dimension="Freedom from confusion", score=means.get("Freedom from confusion", 5.0), reason="Mean of audience persona clarity adjusted for flagged confusion points."),
+        DimensionScore(dimension="Accessibility", score=7.0, reason="Audience readers followed the main point with minimal friction."),
+        DimensionScore(dimension="Claim Evidence", score=4.0, reason="Audience personas want more concrete numbers or verifiable proof."),
+        DimensionScore(dimension="Attention", score=means.get("Attention", 6.0), reason="Mean of audience persona scroll-stop ratings."),
+        DimensionScore(dimension="Objective Fit", score=means.get("Objective Fit", 6.0), reason=f"Mean of audience persona fit ratings for '{obj_label}'."),
+        DimensionScore(dimension="Trust", score=means.get("Trust", 5.0), reason="Mean of audience persona trust ratings."),
     ]
 
 
@@ -1027,8 +1682,9 @@ def _mock_fixes(clusters: list[ConfusionCluster]) -> list[FixSuggestion]:
                     FixSuggestion(
                         target="Body / Pricing line",
                         issue=c.label,
-                        suggestion="Add transparent pricing (e.g., '$19/mo, cancel anytime — 14-day free trial, no card required').",
-                        rationale="Removes fee suspicion for Price-sensitive buyer and First-time customer.",
+                        suggestion="Add transparent pricing (e.g., '[price/mo], cancel anytime — [trial days]-day free trial, no card required').",
+                        rationale="Removes fee suspicion for price-sensitive and first-time readers.",
+                        needs_real_data=["[price/mo]", "[trial days]"],
                     )
                 )
             else:
@@ -1036,8 +1692,9 @@ def _mock_fixes(clusters: list[ConfusionCluster]) -> list[FixSuggestion]:
                     FixSuggestion(
                         target="Headline",
                         issue=c.label,
-                        suggestion="Replace broad adjectives with one concrete metric (e.g., 'Cut onboarding time by 42% in 7 days').",
-                        rationale="Gives Claim skeptic and Competitor loyalist a verifiable reason to switch.",
+                        suggestion="Replace broad adjectives with one concrete metric (e.g., 'Cut onboarding time by [percentage] in [timeframe]').",
+                        rationale="Gives skeptical readers a verifiable reason to consider switching.",
+                        needs_real_data=["[percentage]", "[timeframe]"],
                     )
                 )
     return fixes

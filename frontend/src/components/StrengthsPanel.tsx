@@ -1,15 +1,20 @@
-import type { PersonaReaction, StrengthPoint } from "../types";
+import type { Persona, PersonaReaction, StrengthPoint } from "../types";
 
 interface Props {
   strengths: StrengthPoint[];
   reactions: PersonaReaction[];
+  personas?: Persona[];
 }
 
-function nameFor(id: string, reactions: PersonaReaction[]): string {
-  return reactions.find((r) => r.persona_id === id)?.persona_name ?? id;
+function nameFor(id: string, reactions: PersonaReaction[], personas?: Persona[]): string {
+  return (
+    personas?.find((p) => p.id === id)?.name ??
+    reactions.find((r) => r.persona_id === id)?.persona_name ??
+    id
+  );
 }
 
-export default function StrengthsPanel({ strengths, reactions }: Props) {
+export default function StrengthsPanel({ strengths, reactions, personas }: Props) {
   if (strengths.length === 0) return null;
 
   return (
@@ -26,7 +31,7 @@ export default function StrengthsPanel({ strengths, reactions }: Props) {
           </p>
           {s.personas_who_noticed.length > 0 && (
             <p className="strength-card__personas">
-              Noticed by {s.personas_who_noticed.map((id) => nameFor(id, reactions)).join(", ")}
+              Noticed by {s.personas_who_noticed.map((id) => nameFor(id, reactions, personas)).join(", ")}
             </p>
           )}
         </div>

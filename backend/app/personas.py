@@ -1,3 +1,4 @@
+import re
 from app.models import Persona
 
 # Platform context applied uniformly to every persona during reaction generation.
@@ -39,42 +40,6 @@ PLATFORM_CONTEXT: dict[str, str] = {
 
 # Fixed contrast personas always included alongside generated audience personas and off_target.
 FIXED_CONTRAST_PERSONAS: list[Persona] = [
-    Persona(
-        id="first_time_customer",
-        name="First-time customer",
-        kind="contrast",
-        description=(
-            "Has zero context on the brand or category, needs the value "
-            "proposition explained in plain language, easily lost by "
-            "insider jargon or unexplained acronyms."
-        ),
-        age=31,
-        situation="Browsing on a break, encountering this brand for the very first time",
-        device="Mobile phone",
-        mood="Curious but impatient",
-        prior_experience="None with this brand or category jargon",
-        motivation="Understand what this actually is and whether it solves a real need",
-        skepticism_trigger="Unexplained acronyms, insider buzzwords, or assumed context",
-        language_region="English (General)",
-    ),
-    Persona(
-        id="price_sensitive",
-        name="Price-sensitive buyer",
-        kind="contrast",
-        description=(
-            "Looks for the price before anything else, treats vague or "
-            "hidden pricing as a red flag, assumes the worst about "
-            "'starting at' language."
-        ),
-        age=27,
-        situation="Scrolling at night while comparing budget options",
-        device="Mobile phone",
-        mood="Guarded and budget-conscious",
-        prior_experience="Burned by hidden subscription fees before",
-        motivation="Find out the real total cost upfront before investing time",
-        skepticism_trigger="Missing price, 'starting at' caveats, or 'free trial' without clear terms",
-        language_region="English (General)",
-    ),
     Persona(
         id="claim_skeptic",
         name="Claim skeptic",
@@ -137,3 +102,172 @@ def build_language_lens_persona(target_audience: str) -> Persona:
 
 # Backward-compatible alias for any callers importing DEFAULT_PERSONAS.
 DEFAULT_PERSONAS: list[Persona] = FIXED_CONTRAST_PERSONAS + [build_language_lens_persona("")]
+
+
+# ---------------------------------------------------------------------------
+# Age-band derivation & unique identity enforcement
+# ---------------------------------------------------------------------------
+
+def _split_age_range(min_age: int, max_age: int) -> list[str]:
+    """Split [min_age, max_age] into 2 or 3 contiguous age bands."""
+    if max_age < min_age:
+        min_age, max_age = max_age, min_age
+    span = max_age - min_age + 1
+    if span <= 4:
+        return [f"{min_age}-{max_age}"]
+    num_bands = 2 if span <= 8 else 3
+    step = span // num_bands
+    rem = span % num_bands
+    bands: list[str] = []
+    cur = min_age
+    for idx in range(num_bands):
+        size = step + (1 if idx < rem else 0)
+        end = min(max_age, cur + size - 1)
+        bands.append(f"{cur}-{end}")
+        cur = end + 1
+    return bands
+
+
+def derive_age_bands(
+    target_audience: str,
+    ad_text: str = "",
+    objective: str = "",
+) -> tuple[list[str], str | None]:
+    """Derive 2-3 age bands from target_audience, or infer from ad/objective with an assumption note."""
+    text = (target_audience or "").strip()
+    range_match = re.search(r"\b(\d{2})\s*(?:-|–|to)\s*(\d{2})\b", text, re.IGNORECASE)
+    if range_match:
+        lo = max(16, min(90, int(range_match.group(1))))
+        hi = max(16, min(90, int(range_match.group(2))))
+        return _split_age_range(lo, hi), None
+
+    plus_match = re.search(r"\b(\d{2})\s*\+", text)
+    if plus_match:
+        lo = max(16, min(80, int(plus_match.group(1))))
+        hi = min(85, lo + 25)
+        return _split_age_range(lo, hi), None
+
+    combined = f"{text} {ad_text} {objective}".lower()
+    if any(k in combined for k in ("student", "college", "university", "gen z", "campus")):
+        lo, hi = 18, 24
+        reason = "student/early-career cues in the campaign"
+    elif any(k in combined for k in ("retiree", "senior", "pension", "65+", "medicare")):
+        lo, hi = 55, 70
+        reason = "senior/retiree cues in the campaign"
+    elif any(k in combined for k in ("executive", "enterprise", "founder", "vp", "b2b", "director")):
+        lo, hi = 30, 50
+        reason = "B2B/leadership cues in the campaign"
+    else:
+        lo, hi = 24, 45
+        reason = "general adult consumer cues"
+
+    bands = _split_age_range(lo, hi)
+    assumption = (
+        f"Target audience omitted an age range; inferred {lo}–{hi} ({', '.join(bands)}) from {reason}."
+    )
+    return bands, assumption
+
+
+def age_band_midpoint(band: str) -> int:
+    m = re.match(r"(\d+)\s*-\s*(\d+)", band.strip())
+    if m:
+        return (int(m.group(1)) + int(m.group(2))) // 2
+    return 30
+
+
+_REGIONAL_NAME_POOLS: list[tuple[tuple[str, ...], list[str]]] = [
+    (("spanish", "latam", "mexico", "bilingual", "hispanic"), [
+        "Carlos Mendez", "Lucia Morales", "Mateo Rivera", "Elena Vargas", "Diego Navarro",
+    ]),
+    (("india", "hindi", "south asian", "bengali", "tamil"), [
+        "Priya Nair", "Arjun Mehta", "Kavita Rao", "Rohan Kulkarni", "Ananya Iyer",
+    ]),
+    (("uk", "british", "london", "england"), [
+        "Oliver Bennett", "Hannah Gallagher", "George Whitaker", "Amelia Clarke", "Theo Pritchard",
+    ]),
+    (("canada", "canadian", "toronto"), [
+        "Nadia Tremblay", "Ethan Moreau", "Chloe Bouchard", "Owen Fraser", "Maya Gagnon",
+    ]),
+    (("east asian", "chinese", "japanese", "korean", "singapore"), [
+        "Kenji Sato", "Mei-Ling Zhou", "Min-Jun Park", "Yuki Takahashi", "Rachel Lim",
+    ]),
+    (("africa", "nigeria", "kenya", "ghana"), [
+        "Chinedu Eze", "Amina Mensah", "Tunde Adeyemi", "Zainab Kamau", "Kofi Boateng",
+    ]),
+]
+
+_DEFAULT_NAME_POOL: list[str] = [
+    "Jordan Vance", "Taylor Brooks", "Samira Haddad", "Marcus Lindqvist",
+    "Nora Kowalski", "Devon Mercer", "Claire O'Connor", "Rafael Silva",
+    "Hannah Kim", "Daniel Ortiz",
+]
+
+
+def _pick_pool_for_region(language_region: str | None) -> list[str]:
+    region_lower = (language_region or "").lower()
+    for keywords, pool in _REGIONAL_NAME_POOLS:
+        if any(kw in region_lower for kw in keywords):
+            return pool + _DEFAULT_NAME_POOL
+    return _DEFAULT_NAME_POOL
+
+
+def infer_primary_region(ad_text: str, target_audience: str = "") -> tuple[str, str]:
+    """Infer primary region and an assumption note from currency, regulator, or language cues."""
+    combined = f"{ad_text} {target_audience}"
+    lower = combined.lower()
+
+    if "₹" in combined or "inr" in lower or any(k in lower for k in ("sebi", "rbi", "upi", "india", "indian")):
+        return "India", "Assuming India: ad/audience references ₹/INR or Indian cues"
+    if "£" in combined or "gbp" in lower or any(k in lower for k in ("fca", "nhs", "uk ", "u.k.", "british", "london")):
+        return "UK", "Assuming UK: ad/audience references £/GBP or UK cues"
+    if "€" in combined or "eur" in lower or any(k in lower for k in ("gdpr", "sepa", "eu ", "europe")):
+        return "Europe", "Assuming Europe: ad/audience references €/EUR or EU cues"
+    if "cad" in lower or any(k in lower for k in ("canada", "canadian", "toronto")):
+        return "Canada", "Assuming Canada: ad/audience references CAD or Canadian cues"
+    if "$" in combined or "usd" in lower or any(k in lower for k in ("sec", "fdic", "irs", "401k", "us ", "u.s.", "american")):
+        cue = "$" if "$" in combined else "USD/US cues"
+        return "US", f"Assuming US: ad uses {cue}"
+    return "US", "Assuming US: default primary market (no regional currency or regulator specified)"
+
+
+def _first_name(full_name: str) -> str:
+    parts = (full_name or "").strip().split()
+    return parts[0].lower() if parts else ""
+
+
+def ensure_unique_persona_identities(personas: list[Persona]) -> list[Persona]:
+    """Enforce unique persona_id and unique FIRST names (case-insensitive) across all personas."""
+    seen_ids: set[str] = set()
+    seen_first_names: set[str] = set()
+    result: list[Persona] = []
+
+    for idx, p in enumerate(personas):
+        pid = (p.id or f"persona_{idx + 1}").strip()
+        if pid in seen_ids:
+            suffix = 2
+            while f"{pid}_{suffix}" in seen_ids:
+                suffix += 1
+            pid = f"{pid}_{suffix}"
+        seen_ids.add(pid)
+
+        name = (p.name or f"Persona {idx + 1}").strip()
+        first = _first_name(name)
+        if not first or first in seen_first_names:
+            pool = _pick_pool_for_region(p.language_region)
+            replacement = next(
+                (cand for cand in pool if _first_name(cand) not in seen_first_names),
+                None,
+            )
+            if replacement:
+                name = replacement
+            else:
+                name = f"{name} {idx + 1}"
+            first = _first_name(name)
+        seen_first_names.add(first)
+
+        if pid != p.id or name != p.name:
+            result.append(p.model_copy(update={"id": pid, "name": name}))
+        else:
+            result.append(p)
+
+    return result

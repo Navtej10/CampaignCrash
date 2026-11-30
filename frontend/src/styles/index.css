@@ -1242,3 +1242,185 @@ body {
   font-size: 12px;
   color: var(--text-muted);
 }
+
+.persona-card__age-band {
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+
+.off-target-status {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
+}
+
+.off-target-status--good {
+  background: rgba(76, 175, 109, 0.15);
+  color: var(--good);
+}
+
+.off-target-status--warn {
+  background: rgba(255, 193, 69, 0.15);
+  color: var(--warn);
+}
+
+.flag-unverified {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+}
+
+.flag-evidence {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.fix-placeholder {
+  background: rgba(255, 193, 69, 0.22);
+  color: var(--warn);
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.fix-real-data-note {
+  margin: 4px 0 6px;
+  font-size: 12px;
+  color: var(--warn);
+}
+
+.scores-helper {
+  margin: -6px 0 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.audience-assumption {
+  margin: 0 0 8px;
+  padding: 8px 12px;
+  background: var(--panel-raised);
+  border-left: 3px solid var(--accent);
+  border-radius: 4px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.age-group-note {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.age-group-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.age-group-card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.age-group-card__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.age-group-card__band {
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 15px;
+}
+
+.age-group-card__count {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.age-group-card__counts {
+  display: flex;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.age-group-card__objection {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.age-group-card__scores {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.age-group-card__score-chip {
+  font-size: 11px;
+  background: var(--panel-raised);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 6px;
+  color: var(--text-muted);
+}
+
+.assumptions-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+.assumption-chip {
+  font-size: 12px;
+  color: var(--text-muted);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px 10px;
+}
+
+.persona-card__region-note {
+  font-size: 11px;
+  color: var(--warn);
+  background: rgba(255, 193, 69, 0.12);
+  border-radius: 4px;
+  padding: 1px 6px;
+}
+
+.persona-card__graded {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 0 0 8px;
+}
+
+.cluster-card__counts {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 4px;
+}

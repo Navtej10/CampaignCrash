@@ -32,6 +32,9 @@ class Persona(BaseModel):
     description: str
     kind: PersonaKind = Field(default="contrast", description="audience | contrast | off_target")
     age: int | None = Field(default=None)
+    age_band: str | None = Field(default=None, description="Derived age band, e.g. '25-30'")
+    segment_tags: list[str] = Field(default_factory=list, description="Diversity/segment tags")
+    region_note: str | None = Field(default=None, description="Note if persona is from a different region than primary")
     situation: str | None = Field(default=None, description="Where/when they see the ad")
     device: str | None = Field(default=None)
     mood: str | None = Field(default=None)
@@ -150,6 +153,15 @@ class CampaignInput(BaseModel):
         return self
 
 
+class ReactionFlag(BaseModel):
+    issue: str = Field(..., description="Specific issue this persona noticed")
+    issue_type: Literal["quoted", "missing_element"] = Field(
+        default="quoted", description="quoted | missing_element"
+    )
+    evidence: str = Field(default="", description="Exact quote (max 15 words) from the ad or landing page")
+    unverified: bool = Field(default=False, description="True if evidence could not be verified in campaign text")
+
+
 class PersonaReaction(BaseModel):
     persona_id: str
     persona_name: str
@@ -157,13 +169,19 @@ class PersonaReaction(BaseModel):
     first_read: str = Field(..., description="What this persona thinks the ad/page is offering, in their own words")
     reaction: str = Field(..., description="In-character reaction, written as a quote")
     flags: list[str] = Field(default_factory=list, description="Specific issues this persona noticed")
+    flag_details: list[ReactionFlag] | None = Field(default=None, description="Structured flags with verified evidence quotes")
     would_stop: bool = Field(default=False, description="Would this stop the scroll / grab attention?")
     would_continue: bool = Field(..., description="Would this persona keep reading / click through?")
     trust_level: Literal["low", "medium", "high"] = Field(
         default="medium", description="Trust level after reading: low | medium | high"
     )
-    would_open: bool | None = Field(default=None, description="For email ads: whether they would open the email")
-    search_competitor_note: str | None = Field(default=None, description="For search ads: comparison to competitors")
+    stop_likelihood: int | None = Field(default=None, ge=0, le=10, description="Graded 0-10 scroll-stop likelihood")
+    continue_likelihood: int | None = Field(default=None, ge=0, le=10, description="Graded 0-10 continue/click likelihood")
+    trust_score: int | None = Field(default=None, ge=0, le=10, description="Graded 0-10 trust score")
+    objective_fit: int | None = Field(default=None, ge=0, le=10, description="Graded 0-10 objective fit")
+    clarity_score: int | None = Field(default=None, ge=0, le=10, description="Graded 0-10 message clarity")
+    would_open: bool | None = Field(default=None, description="For emails only: whether they would open the email")
+    search_competitor_note: str | None = Field(default=None, description="For search ads only: comparison to competitors")
 
 
 class ConfusionCluster(BaseModel):
@@ -200,7 +218,7 @@ class HeadlineMetrics(BaseModel):
 
 class DimensionScore(BaseModel):
     dimension: str = Field(..., description="e.g. 'Message Clarity'")
-    score: int = Field(..., ge=0, le=10)
+    score: float = Field(..., ge=0, le=10)
     reason: str = Field(
         ..., description="Must reference specific persona reactions. Never a bare number."
     )
@@ -211,6 +229,19 @@ class FixSuggestion(BaseModel):
     issue: str = Field(..., description="The confusion cluster this addresses")
     suggestion: str = Field(..., description="Concrete rewrite or change")
     rationale: str = Field(..., description="Why this fixes the issue, one line")
+    needs_real_data: list[str] = Field(
+        default_factory=list,
+        description="Bracketed placeholders in suggestion that need real facts before using",
+    )
+
+
+class AgeGroupBreakdown(BaseModel):
+    age_band: str
+    persona_count: int
+    stop_count: int
+    continue_count: int
+    top_objection: str | None = None
+    mean_scores: dict[str, float] = Field(default_factory=dict)
 
 
 class CrashTestResult(BaseModel):
@@ -224,13 +255,16 @@ class CrashTestResult(BaseModel):
     scores: list[DimensionScore]
     fixes: list[FixSuggestion]
     summary: str = Field(..., description="One-line closer, e.g. 'Three parts of the campaign may be misunderstood.'")
+    age_group_breakdown: list[AgeGroupBreakdown] = Field(default_factory=list)
+    audience_assumption: str | None = Field(default=None, description="Assumed age range if target audience omitted it")
+    assumptions: list[str] = Field(default_factory=list, description="Inferred assumptions such as primary region or age range")
 
 
 class ScoreDelta(BaseModel):
     dimension: str
-    before: int
-    after: int
-    change: int
+    before: float
+    after: float
+    change: float
     reason_after: str
 
 

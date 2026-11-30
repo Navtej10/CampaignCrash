@@ -10,6 +10,20 @@ interface Props {
   isRetesting?: boolean;
 }
 
+function renderSuggestionWithPlaceholders(text: string) {
+  const parts = text.split(/(\[[^\]]+\])/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith("[") && part.endsWith("]")) {
+      return (
+        <mark key={idx} className="fix-placeholder">
+          {part}
+        </mark>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
+
 export default function FixSuggestions({
   fixes,
   adFormat,
@@ -38,6 +52,9 @@ export default function FixSuggestions({
       {fixes.map((fix) => {
         const key = fix.target + fix.issue;
         const statusMsg = appliedKeys[key];
+        const hasPlaceholders =
+          (fix.needs_real_data && fix.needs_real_data.length > 0) ||
+          /\[[^\]]+\]/.test(fix.suggestion);
         return (
           <div key={key} className="fix-card">
             <div className="fix-card__head">
@@ -50,7 +67,14 @@ export default function FixSuggestions({
                 {isAssetFormat ? "Copy & Prompt Asset Update" : "Apply"}
               </button>
             </div>
-            <p className="fix-card__suggestion">{fix.suggestion}</p>
+            <p className="fix-card__suggestion">
+              {renderSuggestionWithPlaceholders(fix.suggestion)}
+            </p>
+            {hasPlaceholders && (
+              <p className="fix-real-data-note">
+                Replace with your real facts before using
+              </p>
+            )}
             <p className="fix-card__rationale">{fix.rationale}</p>
             {statusMsg && <p className="fix-card__status">{statusMsg}</p>}
           </div>

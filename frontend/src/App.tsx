@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { retestCampaign, retryAnalysisStream, runCrashTestStream } from "./api/client";
+import AgeGroupBreakdownPanel from "./components/AgeGroupBreakdownPanel";
 import ConfusionClusters from "./components/ConfusionClusters";
 import DeltaPanel from "./components/DeltaPanel";
 import DisagreementPanel from "./components/DisagreementPanel";
@@ -58,6 +59,9 @@ const EMPTY_RESULT: CrashTestResult = {
   scores: [],
   fixes: [],
   summary: "",
+  age_group_breakdown: [],
+  audience_assumption: null,
+  assumptions: [],
 };
 
 export default function App() {
@@ -112,7 +116,13 @@ export default function App() {
       } else if (event.type === "strengths") {
         return { ...prev, strengths: event.data.strengths };
       } else if (event.type === "headline") {
-        return { ...prev, headline_metrics: event.data.headline_metrics };
+        return {
+          ...prev,
+          headline_metrics: event.data.headline_metrics,
+          age_group_breakdown: event.data.age_group_breakdown ?? prev.age_group_breakdown,
+          audience_assumption: event.data.audience_assumption ?? prev.audience_assumption,
+          assumptions: event.data.assumptions ?? prev.assumptions,
+        };
       } else if (event.type === "scores") {
         return { ...prev, scores: event.data.scores };
       } else if (event.type === "fixes") {
@@ -270,9 +280,6 @@ export default function App() {
   );
 
   const reactionList = result?.reactions ?? [];
-  const stopCount = reactionList.filter((r) => r.would_stop).length;
-  const continueCount = reactionList.filter((r) => r.would_continue).length;
-  const highTrustCount = reactionList.filter((r) => r.trust_level === "high").length;
 
   function getReactionKind(reaction: PersonaReaction): PersonaKind | undefined {
     return (
@@ -281,12 +288,18 @@ export default function App() {
     );
   }
 
-  const groupedReactions = PERSONA_KIND_GROUPS.map((group) => ({
-    ...group,
-    items: reactionList.filter((r) => getReactionKind(r) === group.kind),
-  })).filter((g) => g.items.length > 0);
-
+  const audienceReactions = reactionList.filter((r) => getReactionKind(r) === "audience");
+  const stressTestGroups = PERSONA_KIND_GROUPS.filter((g) => g.kind !== "audience")
+    .map((group) => ({
+      ...group,
+      items: reactionList.filter((r) => getReactionKind(r) === group.kind),
+    }))
+    .filter((g) => g.items.length > 0);
   const ungroupedReactions = reactionList.filter((r) => !getReactionKind(r));
+
+  const stopCount = audienceReactions.filter((r) => r.would_stop).length;
+  const continueCount = audienceReactions.filter((r) => r.would_continue).length;
+  const highTrustCount = audienceReactions.filter((r) => r.trust_level === "high").length;
 
   return (
     <div className="app">
@@ -370,6 +383,15 @@ export default function App() {
 
             {result && hasAnyResultData && (
               <div className="report">
+                {result.assumptions && result.assumptions.length > 0 && (
+                  <div className="assumptions-row" aria-label="Inferred assumptions">
+                    {result.assumptions.map((a) => (
+                      <span key={a} className="assumption-chip">
+                        {a}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 {result.summary && <p className="report__summary">{result.summary}</p>}
 
                 {result.headline_metrics && (
@@ -389,6 +411,7 @@ export default function App() {
                 {result.scores.length > 0 && (
                   <section className="report__section">
                     <h2>Scores</h2>
+                    <p className="scores-helper">All scores: higher is better.</p>
                     <div className="score-list">
                       {result.scores.map((s) => (
                         <ScoreBar key={s.dimension} {...s} />
@@ -397,10 +420,24 @@ export default function App() {
                   </section>
                 )}
 
+                {result.age_group_breakdown && result.age_group_breakdown.length > 0 && (
+                  <section className="report__section">
+                    <h2>By age group</h2>
+                    <AgeGroupBreakdownPanel
+                      groups={result.age_group_breakdown}
+                      assumption={result.audience_assumption}
+                    />
+                  </section>
+                )}
+
                 {result.strengths.length > 0 && (
                   <section className="report__section">
                     <h2>What's working, keep this</h2>
-                    <StrengthsPanel strengths={result.strengths} reactions={result.reactions} />
+                    <StrengthsPanel
+                      strengths={result.strengths}
+                      reactions={result.reactions}
+                      personas={result.personas}
+                    />
                   </section>
                 )}
 
@@ -410,6 +447,7 @@ export default function App() {
                     <ConfusionClusters
                       clusters={result.confusion_clusters}
                       reactions={result.reactions}
+                      personas={result.personas}
                     />
                   </section>
                 )}
@@ -420,23 +458,20 @@ export default function App() {
                     <DisagreementPanel
                       disagreements={result.disagreements}
                       reactions={result.reactions}
+                      personas={result.personas}
                     />
                   </section>
                 )}
 
-                {(result.personas.length > 0 || result.reactions.length > 0) && (
+                {(result.personas.length > 0 || audienceReactions.length > 0) && (
                   <section className="report__section">
                     <h2>Persona reactions</h2>
 
                     <div className="persona-summary-bar" aria-live="polite">
                       <span className="persona-summary-bar__stat">
-                        <strong>{result.personas.length}</strong> personas
+                        <strong>{audienceReactions.length}</strong> audience reacted
                       </span>
-                      <span className="persona-summary-bar__sep" aria-hidden="true">·</span>
-                      <span className="persona-summary-bar__stat">
-                        <strong>{reactionList.length}</strong> reacted
-                      </span>
-                      {reactionList.length > 0 && (
+                      {audienceReactions.length > 0 && (
                         <>
                           <span className="persona-summary-bar__sep" aria-hidden="true">·</span>
                           <span className="persona-summary-bar__stat persona-summary-bar__stat--good">
@@ -454,11 +489,11 @@ export default function App() {
                       )}
                     </div>
 
-                    {groupedReactions.map((group) => (
-                      <div key={group.kind} className="persona-group">
-                        <h3 className="persona-group__heading">{group.label}</h3>
+                    {audienceReactions.length > 0 && (
+                      <div className="persona-group">
+                        <h3 className="persona-group__heading">Audience</h3>
                         <div className="persona-list">
-                          {group.items.map((r) => (
+                          {audienceReactions.map((r) => (
                             <PersonaCard
                               key={r.persona_id}
                               reaction={r}
@@ -467,7 +502,7 @@ export default function App() {
                           ))}
                         </div>
                       </div>
-                    ))}
+                    )}
 
                     {ungroupedReactions.length > 0 && (
                       <div className="persona-group">
@@ -482,6 +517,26 @@ export default function App() {
                         </div>
                       </div>
                     )}
+                  </section>
+                )}
+
+                {stressTestGroups.length > 0 && (
+                  <section className="report__section">
+                    <h2>Stress tests</h2>
+                    {stressTestGroups.map((group) => (
+                      <div key={group.kind} className="persona-group">
+                        <h3 className="persona-group__heading">{group.label}</h3>
+                        <div className="persona-list">
+                          {group.items.map((r) => (
+                            <PersonaCard
+                              key={r.persona_id}
+                              reaction={r}
+                              persona={result.personas.find((p) => p.id === r.persona_id)}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
                   </section>
                 )}
 

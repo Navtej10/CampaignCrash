@@ -26,6 +26,9 @@ export interface Persona {
   description: string;
   kind: PersonaKind;
   age?: number | null;
+  age_band?: string | null;
+  segment_tags?: string[];
+  region_note?: string | null;
   situation?: string | null;
   device?: string | null;
   mood?: string | null;
@@ -61,12 +64,27 @@ export type StreamEvent =
   | { type: "reaction"; data: PersonaReaction }
   | { type: "clusters"; data: { confusion_clusters: ConfusionCluster[]; disagreements: DisagreementPoint[] } }
   | { type: "strengths"; data: { strengths: StrengthPoint[] } }
-  | { type: "headline"; data: { headline_metrics: HeadlineMetrics } }
+  | {
+      type: "headline";
+      data: {
+        headline_metrics: HeadlineMetrics;
+        age_group_breakdown?: AgeGroupBreakdown[];
+        audience_assumption?: string | null;
+        assumptions?: string[];
+      };
+    }
   | { type: "scores"; data: { scores: DimensionScore[] } }
   | { type: "fixes"; data: { fixes: FixSuggestion[] } }
   | { type: "done"; data: { summary: string; run_id?: string } }
   | { type: "stage_error"; stage: string; message: string }
   | { type: "error"; message: string };
+
+export interface ReactionFlag {
+  issue: string;
+  issue_type?: "quoted" | "missing_element";
+  evidence: string;
+  unverified?: boolean;
+}
 
 export interface PersonaReaction {
   persona_id: string;
@@ -75,9 +93,15 @@ export interface PersonaReaction {
   first_read: string;
   reaction: string;
   flags: string[];
+  flag_details?: ReactionFlag[] | null;
   would_stop: boolean;
   would_continue: boolean;
   trust_level: "low" | "medium" | "high";
+  stop_likelihood?: number | null;
+  continue_likelihood?: number | null;
+  trust_score?: number | null;
+  objective_fit?: number | null;
+  clarity_score?: number | null;
   would_open?: boolean | null;
   search_competitor_note?: string | null;
 }
@@ -123,6 +147,16 @@ export interface FixSuggestion {
   issue: string;
   suggestion: string;
   rationale: string;
+  needs_real_data?: string[];
+}
+
+export interface AgeGroupBreakdown {
+  age_band: string;
+  persona_count: number;
+  stop_count: number;
+  continue_count: number;
+  top_objection?: string | null;
+  mean_scores: Record<string, number>;
 }
 
 export interface CrashTestResult {
@@ -136,6 +170,9 @@ export interface CrashTestResult {
   scores: DimensionScore[];
   fixes: FixSuggestion[];
   summary: string;
+  age_group_breakdown?: AgeGroupBreakdown[];
+  audience_assumption?: string | null;
+  assumptions?: string[];
 }
 
 export interface ScoreDelta {
