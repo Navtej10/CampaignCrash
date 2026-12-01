@@ -100,13 +100,13 @@ export default function PersonaCard({ reaction, persona }: Props) {
           )}
 
           {reaction.would_open !== undefined && reaction.would_open !== null && (
-            <p className="persona-card__first-read" style={{ marginBottom: "8px" }}>
+            <p className="persona-card__first-read">
               <span>Would Open Email:</span> {reaction.would_open ? "Yes" : "No"}
             </p>
           )}
 
           {reaction.search_competitor_note && (
-            <p className="persona-card__first-read" style={{ marginBottom: "8px" }}>
+            <p className="persona-card__first-read">
               <span>Competitor Comparison:</span> {reaction.search_competitor_note}
             </p>
           )}

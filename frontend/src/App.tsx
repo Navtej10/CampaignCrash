@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { retestCampaign, retryAnalysisStream, runCrashTestStream } from "./api/client";
 import AgeGroupBreakdownPanel from "./components/AgeGroupBreakdownPanel";
 import ConfusionClusters from "./components/ConfusionClusters";
@@ -11,6 +11,10 @@ import PersonaCard from "./components/PersonaCard";
 import ScoreBar from "./components/ScoreBar";
 import StrengthsPanel from "./components/StrengthsPanel";
 import UploadForm from "./components/UploadForm";
+import { BentoSection } from "./components/landing/BentoSection";
+import { ExampleReportsSection } from "./components/landing/ExampleReportsSection";
+import { HeroSection } from "./components/landing/HeroSection";
+import { PillNav } from "./components/ui";
 import type {
   CampaignInput,
   CrashTestResult,
@@ -64,7 +68,12 @@ const EMPTY_RESULT: CrashTestResult = {
   assumptions: [],
 };
 
+function getIsWorkspaceHash(): boolean {
+  return typeof window !== "undefined" && window.location.hash.startsWith("#/app");
+}
+
 export default function App() {
+  const [isWorkspace, setIsWorkspace] = useState<boolean>(getIsWorkspaceHash);
   const [form, setForm] = useState<CampaignInput>(initialForm);
   const [result, setResult] = useState<CrashTestResult | null>(null);
   const [retestDelta, setRetestDelta] = useState<RetestDelta | null>(null);
@@ -74,6 +83,25 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [stageErrors, setStageErrors] = useState<Record<string, string>>({});
   const [runStageLabel, setRunStageLabel] = useState<string | null>(null);
+
+  useEffect(() => {
+    function onHashChange() {
+      setIsWorkspace(getIsWorkspaceHash());
+    }
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  function handleNavigateSection(sectionId: string) {
+    if (getIsWorkspaceHash()) {
+      window.location.hash = "#/";
+      setTimeout(() => {
+        document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth" });
+      }, 40);
+    } else {
+      document.getElementById(sectionId)?.scrollIntoView({ behavior: "smooth" });
+    }
+  }
 
   function handleStreamEvent(event: StreamEvent) {
     if (event.type === "error") {
@@ -159,14 +187,14 @@ export default function App() {
     setResult((prev) =>
       prev
         ? {
-            ...prev,
-            confusion_clusters: [],
-            disagreements: [],
-            strengths: [],
-            scores: [],
-            fixes: [],
-            summary: "",
-          }
+          ...prev,
+          confusion_clusters: [],
+          disagreements: [],
+          strengths: [],
+          scores: [],
+          fixes: [],
+          summary: "",
+        }
         : prev
     );
     try {
@@ -181,7 +209,7 @@ export default function App() {
   function handleApplyFix(fix: FixSuggestion): "patched" | "copied" {
     if (form.ad_format === "single_image" || form.ad_format === "carousel" || form.ad_format === "video") {
       if (navigator.clipboard) {
-        navigator.clipboard.writeText(fix.suggestion).catch(() => {});
+        navigator.clipboard.writeText(fix.suggestion).catch(() => { });
       }
       return "copied";
     }
@@ -269,14 +297,14 @@ export default function App() {
 
   const hasAnyResultData = Boolean(
     result &&
-      (result.personas.length > 0 ||
-        result.reactions.length > 0 ||
-        result.summary ||
-        result.scores.length > 0 ||
-        result.fixes.length > 0 ||
-        result.headline_metrics ||
-        result.confusion_clusters.length > 0 ||
-        result.strengths.length > 0)
+    (result.personas.length > 0 ||
+      result.reactions.length > 0 ||
+      result.summary ||
+      result.scores.length > 0 ||
+      result.fixes.length > 0 ||
+      result.headline_metrics ||
+      result.confusion_clusters.length > 0 ||
+      result.strengths.length > 0)
   );
 
   const reactionList = result?.reactions ?? [];
@@ -301,14 +329,38 @@ export default function App() {
   const continueCount = audienceReactions.filter((r) => r.would_continue).length;
   const highTrustCount = audienceReactions.filter((r) => r.trust_level === "high").length;
 
+  function handleOpenExampleCampaign(input: CampaignInput) {
+    setForm(input);
+    setError(null);
+    window.location.hash = "#/app";
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  if (!isWorkspace) {
+    return (
+      <div className="cc-shell">
+        <a href="#main-content" className="skip-link">
+          Skip to content
+        </a>
+        <PillNav onNavigateSection={handleNavigateSection} />
+        <main id="main-content" className="cc-landing">
+          <HeroSection />
+          <BentoSection />
+          <ExampleReportsSection onLoadExample={handleOpenExampleCampaign} />
+        </main>
+      </div>
+    );
+  }
+
   return (
-    <div className="app">
-      <header className="app-header">
-        <span className="app-header__mark">CampaignCrash</span>
-        <p className="app-header__tagline">
-          Crash-test your marketing campaign before you spend money on it.
-        </p>
-      </header>
+    <div className="app" style={{ paddingTop: "80px" }}>
+      <a href="#workspace-main" className="skip-link">
+        Skip to workspace
+      </a>
+      <PillNav
+        onNavigateSection={handleNavigateSection}
+        tagline="Crash-test your marketing campaign before you spend money on it."
+      />
 
       <div className="app-body">
         <aside className="app-sidebar">
@@ -324,7 +376,7 @@ export default function App() {
           />
         </aside>
 
-        <main className="app-report">
+        <main id="workspace-main" className="app-report">
           <div className="report-container">
             <ErrorBanner
               error={error}
