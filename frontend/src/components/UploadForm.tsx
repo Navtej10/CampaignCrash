@@ -37,6 +37,8 @@ interface Props {
   onSubmit: (input: CampaignInput) => void;
   onRetest?: () => void;
   canRetest?: boolean;
+  includeStressTests?: boolean;
+  onIncludeStressTestsChange?: (checked: boolean) => void;
   isRunning: boolean;
   isRetesting?: boolean;
   runStageLabel?: string | null;
@@ -79,6 +81,8 @@ export default function UploadForm({
   onSubmit,
   onRetest,
   canRetest,
+  includeStressTests = false,
+  onIncludeStressTestsChange,
   isRunning,
   isRetesting,
   runStageLabel,
@@ -332,14 +336,27 @@ export default function UploadForm({
           )}
         </button>
         {canRetest && onRetest && (
-          <button
-            type="button"
-            className="retest-button"
-            onClick={onRetest}
-            disabled={isRunning || isRetesting}
-          >
-            {isRetesting ? "Re-testing…" : "Re-test"}
-          </button>
+          <>
+            <button
+              type="button"
+              className="retest-button"
+              onClick={onRetest}
+              disabled={isRunning || isRetesting}
+            >
+              {isRetesting ? "Re-testing…" : "Re-test"}
+            </button>
+            {onIncludeStressTestsChange && (
+              <label className="retest-stress-toggle" style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px", cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={includeStressTests}
+                  onChange={(e) => onIncludeStressTestsChange(e.target.checked)}
+                  disabled={isRunning || isRetesting}
+                />
+                Include stress tests
+              </label>
+            )}
+          </>
         )}
       </div>
     </form>

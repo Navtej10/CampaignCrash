@@ -1,6 +1,13 @@
 import { useEffect, useState } from "react";
-import { retestCampaign, retryAnalysisStream, runCrashTestStream } from "./api/client";
+import {
+  RateLimitError,
+  getHealth,
+  retestCampaign,
+  retryAnalysisStream,
+  runCrashTestStream,
+} from "./api/client";
 import AgeGroupBreakdownPanel from "./components/AgeGroupBreakdownPanel";
+import CampaignBriefCard from "./components/CampaignBriefCard";
 import ConfusionClusters from "./components/ConfusionClusters";
 import DeltaPanel from "./components/DeltaPanel";
 import DisagreementPanel from "./components/DisagreementPanel";
@@ -17,6 +24,7 @@ import { HeroSection } from "./components/landing/HeroSection";
 import { PillNav } from "./components/ui";
 import type {
   CampaignInput,
+  ChangelogEntry,
   CrashTestResult,
   FixSuggestion,
   PersonaKind,
@@ -54,6 +62,7 @@ const PERSONA_KIND_GROUPS: { kind: PersonaKind; label: string }[] = [
 
 const EMPTY_RESULT: CrashTestResult = {
   run_id: null,
+  brief: null,
   personas: [],
   reactions: [],
   confusion_clusters: [],
@@ -61,6 +70,8 @@ const EMPTY_RESULT: CrashTestResult = {
   strengths: [],
   headline_metrics: null,
   scores: [],
+  issues: [],
+  rewrite: null,
   fixes: [],
   summary: "",
   age_group_breakdown: [],
@@ -76,11 +87,16 @@ export default function App() {
   const [isWorkspace, setIsWorkspace] = useState<boolean>(getIsWorkspaceHash);
   const [form, setForm] = useState<CampaignInput>(initialForm);
   const [result, setResult] = useState<CrashTestResult | null>(null);
+  const [runInput, setRunInput] = useState<CampaignInput | null>(null);
   const [retestDelta, setRetestDelta] = useState<RetestDelta | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [isRetryingAnalysis, setIsRetryingAnalysis] = useState(false);
   const [isRetesting, setIsRetesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [rateLimitError, setRateLimitError] = useState<RateLimitError | null>(null);
+  const [preflightWarning, setPreflightWarning] = useState<string | null>(null);
+  const [lightMode, setLightMode] = useState(false);
+  const [includeStressTests, setIncludeStressTests] = useState(false);
   const [stageErrors, setStageErrors] = useState<Record<string, string>>({});
   const [runStageLabel, setRunStageLabel] = useState<string | null>(null);
 
@@ -91,6 +107,17 @@ export default function App() {
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  useEffect(() => {
+    if (!isWorkspace) return;
+    getHealth()
+      .then((h) => {
+        if (typeof h.light_mode === "boolean") {
+          setLightMode(h.light_mode);
+        }
+      })
+      .catch(() => {});
+  }, [isWorkspace]);
 
   function handleNavigateSection(sectionId: string) {
     if (getIsWorkspaceHash()) {
@@ -104,6 +131,16 @@ export default function App() {
   }
 
   function handleStreamEvent(event: StreamEvent) {
+    if (event.type === "start") {
+      if (typeof event.data.light_mode === "boolean") {
+        setLightMode(event.data.light_mode);
+      }
+      if (event.data.warning) {
+        setPreflightWarning(event.data.warning);
+      }
+      setResult((prev) => (prev ? { ...prev, run_id: event.data.run_id, light_mode: event.data.light_mode } : prev));
+      return;
+    }
     if (event.type === "error") {
       setError(event.message);
       return;
@@ -113,7 +150,9 @@ export default function App() {
       return;
     }
 
-    if (event.type === "persona") {
+    if (event.type === "brief") {
+      setRunStageLabel("Understanding campaign...");
+    } else if (event.type === "persona") {
       setRunStageLabel("Generating personas...");
     } else if (event.type === "reaction") {
       setRunStageLabel("Reading ads...");
@@ -124,14 +163,18 @@ export default function App() {
       event.type === "scores"
     ) {
       setRunStageLabel("Analyzing reactions...");
+    } else if (event.type === "issues") {
+      setRunStageLabel("Diagnosing issues...");
     } else if (event.type === "fixes") {
-      setRunStageLabel("Generating fixes...");
+      setRunStageLabel("Generating rewrite...");
     }
 
     setResult((prev) => {
       if (!prev) return prev;
 
-      if (event.type === "persona") {
+      if (event.type === "brief") {
+        return { ...prev, brief: event.data };
+      } else if (event.type === "persona") {
         return { ...prev, personas: [...prev.personas, event.data] };
       } else if (event.type === "reaction") {
         return { ...prev, reactions: [...prev.reactions, event.data] };
@@ -153,8 +196,10 @@ export default function App() {
         };
       } else if (event.type === "scores") {
         return { ...prev, scores: event.data.scores };
+      } else if (event.type === "issues") {
+        return { ...prev, issues: event.data.issues };
       } else if (event.type === "fixes") {
-        return { ...prev, fixes: event.data.fixes };
+        return { ...prev, fixes: event.data.fixes, rewrite: event.data.rewrite ?? prev.rewrite };
       } else if (event.type === "done") {
         return { ...prev, summary: event.data.summary, run_id: event.data.run_id ?? prev.run_id };
       }
@@ -165,14 +210,21 @@ export default function App() {
   async function handleSubmit(input: CampaignInput) {
     setIsRunning(true);
     setError(null);
+    setRateLimitError(null);
+    setPreflightWarning(null);
     setStageErrors({});
-    setRunStageLabel("Generating personas...");
+    setRunStageLabel("Understanding campaign...");
     setRetestDelta(null);
+    setRunInput(structuredClone(input));
     setResult({ ...EMPTY_RESULT });
     try {
       await runCrashTestStream(input, handleStreamEvent);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Something went wrong.");
+      if (err instanceof RateLimitError) {
+        setRateLimitError(err);
+      } else {
+        setError(err instanceof Error ? err.message : "Something went wrong.");
+      }
     } finally {
       setIsRunning(false);
       setRunStageLabel(null);
@@ -183,6 +235,7 @@ export default function App() {
     if (!result?.run_id) return;
     setIsRetryingAnalysis(true);
     setError(null);
+    setRateLimitError(null);
     setStageErrors({});
     setResult((prev) =>
       prev
@@ -192,6 +245,8 @@ export default function App() {
           disagreements: [],
           strengths: [],
           scores: [],
+          issues: [],
+          rewrite: null,
           fixes: [],
           summary: "",
         }
@@ -200,7 +255,11 @@ export default function App() {
     try {
       await retryAnalysisStream(result.run_id, handleStreamEvent);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Retry analysis failed.");
+      if (err instanceof RateLimitError) {
+        setRateLimitError(err);
+      } else {
+        setError(err instanceof Error ? err.message : "Retry analysis failed.");
+      }
     } finally {
       setIsRetryingAnalysis(false);
     }
@@ -262,16 +321,97 @@ export default function App() {
     return "patched";
   }
 
+  function handleApplyAllRewrite(revisedAd: string, revisedLanding?: string | null) {
+    setForm((prev) => {
+      const content = { ...(prev.advertisement_content || {}) } as Record<string, unknown>;
+      if (prev.ad_format === "text_copy") {
+        content.text = revisedAd;
+      } else if (prev.ad_format === "audio") {
+        content.script = revisedAd;
+      } else if (prev.ad_format === "cta_banner") {
+        const lines = revisedAd.split("\n").map((l) => l.trim()).filter(Boolean);
+        if (lines.length >= 3) {
+          content.headline = lines[0];
+          content.subtext = lines.slice(1, -1).join(" ");
+          content.button_text = lines[lines.length - 1];
+        } else {
+          content.headline = revisedAd;
+        }
+      } else if (prev.ad_format === "email") {
+        const lines = revisedAd.split("\n");
+        if (lines.length >= 3) {
+          content.subject = lines[0];
+          content.preview_text = lines[1];
+          content.body = lines.slice(2).join("\n").trim();
+        } else {
+          content.body = revisedAd;
+        }
+      } else if (prev.ad_format === "search_ad") {
+        const lines = revisedAd.split("\n").map((l) => l.trim()).filter(Boolean);
+        if (lines.length >= 2) {
+          content.headlines = [lines[0].slice(0, 30)];
+          content.descriptions = [lines.slice(1).join(" ").slice(0, 90)];
+        } else {
+          content.headlines = [revisedAd.slice(0, 30)];
+        }
+      }
+      return {
+        ...prev,
+        advertisement_content: content,
+        landing_page: revisedLanding !== undefined && revisedLanding !== null ? revisedLanding : prev.landing_page,
+      };
+    });
+  }
+
+  function handleApplyChange(entry: ChangelogEntry): boolean {
+    if (!entry.before) return false;
+    let replaced = false;
+
+    const replaceOnce = (text: string): string => {
+      const idx = text.indexOf(entry.before);
+      if (idx === -1 || text.indexOf(entry.before, idx + entry.before.length) !== -1) {
+        return text;
+      }
+      replaced = true;
+      return text.slice(0, idx) + entry.after + text.slice(idx + entry.before.length);
+    };
+
+    setForm((prev) => {
+      const nextLanding = prev.landing_page ? replaceOnce(prev.landing_page) : prev.landing_page;
+      const content = { ...(prev.advertisement_content || {}) } as Record<string, unknown>;
+      for (const key of ["text", "script", "headline", "subtext", "button_text", "subject", "preview_text", "body"]) {
+        if (typeof content[key] === "string") {
+          content[key] = replaceOnce(content[key] as string);
+        }
+      }
+      if (Array.isArray(content.headlines)) {
+        content.headlines = (content.headlines as string[]).map((h) => replaceOnce(h).slice(0, 30));
+      }
+      if (Array.isArray(content.descriptions)) {
+        content.descriptions = (content.descriptions as string[]).map((d) => replaceOnce(d).slice(0, 90));
+      }
+      return { ...prev, advertisement_content: content, landing_page: nextLanding };
+    });
+
+    return replaced;
+  }
+
   async function handleRetest() {
     if (!result?.run_id) return;
     setIsRetesting(true);
     setError(null);
+    setRateLimitError(null);
     try {
-      const rt = await retestCampaign(result.run_id, form);
+      const rt = await retestCampaign(result.run_id, form, includeStressTests);
+      setRunInput(structuredClone(form));
       setResult(rt.result);
       setRetestDelta(rt.delta);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Re-test failed.");
+      if (err instanceof RateLimitError) {
+        setRateLimitError(err);
+      } else {
+        setError(err instanceof Error ? err.message : "Re-test failed.");
+      }
     } finally {
       setIsRetesting(false);
     }
@@ -280,15 +420,17 @@ export default function App() {
   function handleLoadDemo() {
     setForm(DEMO_CAMPAIGN);
     setError(null);
+    setRateLimitError(null);
   }
 
   function handleDismissError() {
     setError(null);
+    setRateLimitError(null);
     setStageErrors({});
   }
 
   function handleBannerRetry() {
-    if (result?.run_id && Object.keys(stageErrors).length > 0) {
+    if (result?.run_id && (Object.keys(stageErrors).length > 0 || (result.reactions.length > 0 && !result.summary))) {
       handleRetryAnalysis();
     } else {
       handleSubmit(form);
@@ -297,7 +439,8 @@ export default function App() {
 
   const hasAnyResultData = Boolean(
     result &&
-    (result.personas.length > 0 ||
+    (result.brief ||
+      result.personas.length > 0 ||
       result.reactions.length > 0 ||
       result.summary ||
       result.scores.length > 0 ||
@@ -370,6 +513,8 @@ export default function App() {
             onSubmit={handleSubmit}
             onRetest={handleRetest}
             canRetest={Boolean(result?.run_id)}
+            includeStressTests={includeStressTests}
+            onIncludeStressTestsChange={setIncludeStressTests}
             isRunning={isRunning}
             isRetesting={isRetesting}
             runStageLabel={runStageLabel}
@@ -380,11 +525,36 @@ export default function App() {
           <div className="report-container">
             <ErrorBanner
               error={error}
+              rateLimitError={rateLimitError}
               stageErrors={stageErrors}
               onDismiss={handleDismissError}
               onRetry={!isRunning ? handleBannerRetry : undefined}
               isRetrying={isRetryingAnalysis || isRunning}
             />
+
+            {preflightWarning && (
+              <div className="results-error-banner" role="status">
+                <div className="results-error-banner__top">
+                  <p className="results-error-banner__message">{preflightWarning}</p>
+                  <button
+                    type="button"
+                    className="results-error-banner__dismiss"
+                    onClick={() => setPreflightWarning(null)}
+                    aria-label="Dismiss warning"
+                  >
+                    ×
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {(lightMode || result?.light_mode) && (
+              <div className="assumptions-row" style={{ marginBottom: "12px" }}>
+                <span className="assumption-chip" title="DEV_LIGHT_MODE=1: reduced persona roster (2 audience, 1 contrast, 1 off-target)">
+                  Light mode
+                </span>
+              </div>
+            )}
 
             {!hasAnyResultData && !isRunning && (
               <div className="empty-state">
@@ -444,6 +614,7 @@ export default function App() {
                     ))}
                   </div>
                 )}
+                {result.brief && <CampaignBriefCard brief={result.brief} />}
                 {result.summary && <p className="report__summary">{result.summary}</p>}
 
                 {result.headline_metrics && (
@@ -592,15 +763,23 @@ export default function App() {
                   </section>
                 )}
 
-                {result.fixes.length > 0 && (
+                {(result.rewrite || result.fixes.length > 0) && (
                   <section className="report__section">
-                    <h2>Suggested fixes</h2>
+                    <h2>{result.rewrite ? "Suggested rewrite" : "Suggested fixes"}</h2>
                     <FixSuggestions
                       fixes={result.fixes}
+                      rewrite={result.rewrite}
+                      issues={result.issues}
+                      form={form}
+                      originalInput={runInput}
                       adFormat={form.ad_format}
                       onApplyFix={handleApplyFix}
+                      onApplyAllRewrite={handleApplyAllRewrite}
+                      onApplyChange={handleApplyChange}
                       onRetest={handleRetest}
                       canRetest={Boolean(result.run_id)}
+                      includeStressTests={includeStressTests}
+                      onIncludeStressTestsChange={setIncludeStressTests}
                       isRetesting={isRetesting}
                     />
                   </section>

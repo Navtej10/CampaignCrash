@@ -179,3 +179,75 @@ def test_band_means_differ_for_different_persona_scores():
     assert by_band["32-38"].mean_scores["Attention"] == 2.5
     assert by_band["25-31"].mean_scores["Trust"] != by_band["32-38"].mean_scores["Trust"]
     assert engine._strip_stray_label_lines("Competitor Comparison: Finley\nActual reaction here.") == "Actual reaction here."
+
+
+def test_build_brief_and_claims_diff_in_mock_mode():
+    campaign = _sample_campaign(
+        advertisement_content={
+            "text": "Stop letting inflation eat your paycheck. Finley uses institutional-grade AI algorithms to auto-optimize your portfolio 24/7 with zero effort. Download now and get a free $50 bonus!"
+        },
+        landing_page="Welcome to Finley. Terms apply to promotional bonus. Investing involves risk.",
+    )
+    brief = engine.build_brief(campaign)
+    assert brief.cta.present is True
+    assert brief.format_constraints.format == "text_copy"
+    assert brief.format_constraints.word_count > 0
+    assert "max_headlines" not in brief.format_constraints.limits
+    assert len(brief.claims) >= 1
+    assert len(brief.ad_vs_landing_conflicts) == 1
+
+    result = engine.run_crash_test(campaign)
+    assert result.brief is not None
+    assert any(c.claim_ids for c in result.confusion_clusters)
+
+    revised = _sample_campaign(
+        advertisement_content={
+            "text": "Automated index-fund rebalancing for salaried savers at 0.25% annual fee."
+        },
+        landing_page="Finley — 0.25% flat annual fee. Investing involves risk.",
+    )
+    retest = engine.retest_campaign(result.run_id, revised)
+    assert retest.delta.claims_diff is not None
+    assert len(retest.delta.claims_diff.removed) >= 1
+    assert len(retest.delta.claims_diff.added) >= 1
+
+
+def test_phase2_diagnose_and_rewrite_in_mock_mode():
+    campaign = _sample_campaign(
+        advertisement_content={
+            "text": "Stop letting inflation eat your paycheck. Finley uses institutional-grade AI algorithms to auto-optimize your portfolio 24/7 with zero effort. Join 50,000+ smart investors building generational wealth today. Download now and get a free $50 bonus!"
+        },
+        landing_page="Welcome to Finley. Terms apply to promotional bonus. Investing involves risk.",
+    )
+    result = engine.run_crash_test(campaign)
+    assert 1 <= len(result.issues) <= 5
+    assert result.rewrite is not None
+    assert result.rewrite.mode == "text_rewrite"
+    assert result.rewrite.revised_ad_copy is not None
+    assert len(result.rewrite.changelog) >= 1
+    assert len(result.fixes) == len(result.rewrite.changelog)
+
+    # Cluster merging by shared claim_id
+    c1 = ConfusionCluster(label="A", description="d1", raised_by=["a1", "a2"], severity="medium", claim_ids=["c1"])
+    c2 = ConfusionCluster(label="B", description="d2", raised_by=["a3"], severity="high", claim_ids=["c1"])
+    personas = [
+        Persona(id="a1", name="P1", description="", kind="audience"),
+        Persona(id="a2", name="P2", description="", kind="audience"),
+        Persona(id="a3", name="P3", description="", kind="audience"),
+    ]
+    merged = engine.diagnose_issues([c1, c2], brief=None, personas=personas)
+    assert len(merged) == 1
+    assert merged[0].audience_count == 3
+    assert merged[0].severity == "high"
+    assert merged[0].score == 9
+
+    # Direction notes mode for single_image
+    img_campaign = _sample_campaign(
+        ad_format="single_image",
+        advertisement_content={"image": "ZmFrZQ==", "image_media_type": "image/png", "ad_platform": "instagram_feed"},
+        landing_page=None,
+    )
+    _, img_rewrite = engine.suggest_fixes(img_campaign, [c2])
+    assert img_rewrite is not None
+    assert img_rewrite.mode == "direction_notes"
+    assert img_rewrite.revised_ad_copy is None

@@ -5,6 +5,27 @@ Personas must produce SPECIFIC, checkable reactions ("I assumed X because of Y p
 never generic sentiment ("seems fine", "looks great").
 """
 
+BRIEF_SYSTEM = """Extract a terse structured campaign brief. Output ONLY the schema, no commentary.
+
+Rules:
+- offer: max 25 words summarizing what is offered.
+- objective_restated: 1 short sentence restating the campaign goal.
+- tone: max 6 words.
+- cta_text: exact CTA phrase from text, or null if none.
+- claims: max 8 items. Each `text` MUST be an exact quote (max 15 words) copied from the ad or landing page. Assign id c1..cN, type in [factual, superlative, social_proof, price, guarantee, urgency, feature], verifiable_in_text (true only if proof/mechanics/terms are in the text).
+- present_elements / missing_elements: ONLY from [price, terms, disclaimer, proof, cta, contact, brand, guarantee, deadline].
+- ad_vs_landing_conflicts: max 4 items (empty list if no landing page); ad_quote and landing_quote must be exact quotes, issue max 15 words."""
+
+BRIEF_USER_TEMPLATE = """Format: {ad_format} | Platform: {platform}
+Objective: {campaign_objective}
+Target audience: {target_audience}
+Code signals: cta_detected={cta_detected}, has_numbers_or_currency={has_numbers_or_currency}
+
+--- ADVERTISEMENT ---
+{advertisement}
+
+{landing_page_section}"""
+
 PERSONA_GEN_SYSTEM = """You are an audience researcher creating concrete, realistic user \
 personas for a marketing campaign crash test. Avoid generic demographics or vague traits. \
 Every persona must have a specific name, age, real-world situation (where and when they see \
@@ -109,11 +130,13 @@ CLUSTER_USER_TEMPLATE = """Here are persona reactions to a campaign:
 
 {reactions_json}
 
+{brief_section}
 Cluster the flags raised above into up to 4 named confusion points. For each:
 - label: a short, specific name (e.g. "Hidden pricing", not "Pricing issue")
 - description: what's actually confusing or misleading, in plain language
 - raised_by: which persona_ids raised something in this cluster
 - severity: low, medium, or high, based on how many personas raised it and how central it is to the objective
+- claim_ids: optional list of matching brief claim ids (e.g. ["c1"]) if the cluster is about those claims
 
 CRITICAL RULE: Do not merge two flags into one cluster unless they are about the exact same underlying element of the campaign. Over-clustering is a failure mode. Maintain distinct issues as distinct clusters.
 
@@ -146,6 +169,7 @@ clusters — never invent a justification that isn't grounded in what personas a
 
 SCORING_USER_TEMPLATE = """Stated Campaign Objective: {campaign_objective}
 
+{brief_facts}
 Persona reactions:
 {reactions_json}
 
@@ -212,32 +236,28 @@ citing specific personas/clusters and must follow these rubric anchors:
    - 9-10: High trust across the board; transparent, grounded, and credible even to skeptics."""
 
 
-FIX_SYSTEM = """You propose concrete, minimal fixes to a marketing campaign, each \
-addressing one specific confusion cluster. Fixes should be small, \
-actionable rewrites — not a full campaign redo. Every fix needs a one-line \
-rationale tying it back to the issue it addresses.
+FIX_SYSTEM = """Produce ONE coherent revised version of the campaign (or directional notes if mode is direction_notes), NOT a list of tips.
 
-Strict placeholder rule:
-- Describe what the product does ONLY with words already in the ad/landing page; otherwise use a placeholder like [what the AI actually does].
-- NEVER introduce new mechanisms, features, numbers, years, counts, languages, certifications, prices, names, or regions not present in the original campaign input.
-- Wherever a rewrite needs a fact or capability not in the input, use a bracketed placeholder like [what the AI actually does], [number of users], [launch year], [languages supported], [registration number], [price/mo].
-- List every placeholder used in `needs_real_data`."""
+Rules:
+- Minimal diff: change only what the top issues require; keep untouched sentences verbatim; preserve the original tone.
+- Preserve every strength verbatim unless an issue directly conflicts with it (if so, explain in `why`).
+- Length budget: revised ad copy must stay within +15% of original_words and within any hard limit in format_constraints.limits.
+- Never invent facts, numbers, names, certifications, capabilities, regions, prices, or features. Use bracketed placeholders like [minimum deposit] and list every placeholder in needs_real_data.
+- Every changelog entry must reference an issue_id from top_issues. `before` must be an exact quote from the original text (unless direction_notes).
+- Short fields only: why max 20 words, expected_effect max 15 words."""
 
-FIX_USER_TEMPLATE = """Confusion clusters:
-{clusters_json}
+FIX_USER_TEMPLATE = """Mode: {mode}
+Tone: {tone}
+Format constraints: {format_constraints_json}
+Top issues: {issues_json}
+Strengths to preserve: {strengths_json}
 
 Original advertisement:
 {advertisement}
 
 Original landing page:
 {landing_page}
-
-For each confusion cluster with severity medium or high, propose one fix (keep every field concise, max 1-2 sentences):
-- target: what part of the campaign this touches (Headline, CTA, Pricing line, Ad Copy, Subject, Body, etc.)
-- issue: which confusion cluster this addresses
-- suggestion: a concrete rewrite or change (use [bracketed placeholders] for any fact not in the input)
-- rationale: one line on why this fixes it
-- needs_real_data: list of bracketed placeholders used in suggestion (or [] if none)"""
+{shorten_instruction}"""
 
 
 CLUSTER_MATCH_SYSTEM = """You compare confusion clusters from an original campaign crash test \

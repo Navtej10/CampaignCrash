@@ -4,6 +4,62 @@ const API_BASE: string = (
   (import.meta.env.VITE_API_URL as string | undefined) ?? ""
 ).replace(/\/+$/, "");
 
+export class RateLimitError extends Error {
+  kind: "daily" | "minute";
+  retryAfterSeconds: number | null;
+
+  constructor(
+    message: string,
+    retryAfterSeconds: number | null = null,
+    kind: "daily" | "minute" = "minute"
+  ) {
+    super(message);
+    this.name = "RateLimitError";
+    this.retryAfterSeconds = retryAfterSeconds;
+    this.kind = kind;
+  }
+}
+
+interface ErrorResponseBody {
+  detail?: string;
+  kind?: "daily" | "minute";
+  retry_after_seconds?: number | null;
+}
+
+async function _throwIfNotOk(res: Response, fallbackMessage: string): Promise<never> {
+  const body = (await res.json().catch(() => ({}))) as ErrorResponseBody;
+  if (res.status === 429) {
+    const headerRetry = res.headers.get("Retry-After");
+    const parsedHeader = headerRetry ? Number(headerRetry) : NaN;
+    const retryAfterSeconds =
+      typeof body.retry_after_seconds === "number"
+        ? body.retry_after_seconds
+        : Number.isFinite(parsedHeader)
+          ? parsedHeader
+          : null;
+    throw new RateLimitError(
+      body.detail ?? "AI usage limit reached.",
+      retryAfterSeconds,
+      body.kind === "daily" ? "daily" : "minute"
+    );
+  }
+  throw new Error(body.detail ?? `${fallbackMessage} with status ${res.status}`);
+}
+
+export interface HealthStatus {
+  status: string;
+  mock_mode: boolean;
+  light_mode?: boolean;
+}
+
+export async function getHealth(): Promise<HealthStatus> {
+  const res = await fetch(`${API_BASE}/api/health`);
+  if (!res.ok) {
+    throw new Error(`Health check failed with status ${res.status}`);
+  }
+  return res.json();
+}
+
 export async function runCrashTest(input: CampaignInput): Promise<CrashTestResult> {
   const res = await fetch(`${API_BASE}/api/crash-test`, {
     method: "POST",
@@ -12,8 +68,7 @@ export async function runCrashTest(input: CampaignInput): Promise<CrashTestResul
   });
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail ?? `Request failed with status ${res.status}`);
+    await _throwIfNotOk(res, "Request failed");
   }
 
   return res.json();
@@ -21,17 +76,21 @@ export async function runCrashTest(input: CampaignInput): Promise<CrashTestResul
 
 export async function retestCampaign(
   runId: string,
-  revisedInput: CampaignInput
+  revisedInput: CampaignInput,
+  includeStressTests = false
 ): Promise<RetestResult> {
   const res = await fetch(`${API_BASE}/api/crash-test/retest`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ run_id: runId, revised_input: revisedInput }),
+    body: JSON.stringify({
+      run_id: runId,
+      revised_input: revisedInput,
+      include_stress_tests: includeStressTests,
+    }),
   });
 
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail ?? `Retest failed with status ${res.status}`);
+    await _throwIfNotOk(res, "Retest failed");
   }
 
   return res.json();
@@ -42,8 +101,7 @@ async function _readSseStream(
   onEvent: (event: StreamEvent) => void
 ): Promise<void> {
   if (!res.ok) {
-    const body = await res.json().catch(() => ({}));
-    throw new Error(body.detail ?? `Request failed with status ${res.status}`);
+    await _throwIfNotOk(res, "Request failed");
   }
 
   if (!res.body) throw new Error("No response body");
@@ -64,12 +122,23 @@ async function _readSseStream(
     for (const line of lines) {
       if (line.startsWith("data: ")) {
         const dataStr = line.slice(6);
+        let event: StreamEvent;
         try {
-          const event = JSON.parse(dataStr) as StreamEvent;
-          onEvent(event);
+          event = JSON.parse(dataStr) as StreamEvent;
         } catch (err) {
           console.error("Failed to parse SSE line", dataStr, err);
+          continue;
         }
+        if (event.type === "stage_error" && event.kind === "rate_limit") {
+          const retryAfter =
+            typeof event.retry_after_seconds === "number" ? event.retry_after_seconds : null;
+          throw new RateLimitError(
+            event.message || "AI usage limit reached.",
+            retryAfter,
+            retryAfter !== null && retryAfter > 60 ? "daily" : "minute"
+          );
+        }
+        onEvent(event);
       }
     }
   }

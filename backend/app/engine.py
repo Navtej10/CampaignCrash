@@ -1,7 +1,10 @@
 import asyncio
+import contextvars
 import json
 import logging
+import math
 import re
+import threading
 import time
 import uuid
 from collections import Counter
@@ -10,16 +13,32 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field
 
 from app import prompts
-from app.config import GROQ_API_KEY, CAMPAIGNCRASH_MODEL, MOCK_MODE
+from app.config import (
+    CAMPAIGNCRASH_MODEL,
+    DEBUG_USAGE,
+    DEV_LIGHT_MODE,
+    FORMAT_CONSTRAINTS,
+    GROQ_API_KEY,
+    MOCK_MODE,
+)
 from app.models import (
+    AdVsLandingConflict,
     AgeGroupBreakdown,
+    BriefClaim,
+    BriefCTA,
+    BriefVocabulary,
+    CampaignBrief,
     CampaignInput,
+    ChangelogEntry,
+    ClaimsDiff,
     ClusterChange,
     ConfusionCluster,
     CrashTestResult,
+    DiagnosedIssue,
     DimensionScore,
     DisagreementPoint,
     FixSuggestion,
+    FormatConstraints,
     HeadlineDelta,
     HeadlineMetrics,
     Persona,
@@ -27,6 +46,8 @@ from app.models import (
     ReactionFlag,
     RetestDelta,
     RetestResult,
+    RewriteBudget,
+    RewriteResult,
     ScoreDelta,
     StrengthPoint,
 )
@@ -69,6 +90,7 @@ def save_run(
     campaign: CampaignInput,
     result: CrashTestResult | None = None,
     reactions: list[PersonaReaction] | None = None,
+    brief: CampaignBrief | None = None,
 ) -> None:
     _prune_run_store()
     _RUN_STORE[run_id] = {
@@ -76,6 +98,7 @@ def save_run(
         "campaign": campaign,
         "result": result,
         "reactions": reactions if reactions is not None else (result.reactions if result else []),
+        "brief": brief if brief is not None else (result.brief if result else None),
         "created_at": time.time(),
     }
 
@@ -88,6 +111,17 @@ def get_run(run_id: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 # Tool schemas for structured LLM outputs
 # ---------------------------------------------------------------------------
+
+class BriefLLMResult(BaseModel):
+    offer: str
+    objective_restated: str
+    tone: str
+    cta_text: str | None = None
+    claims: list[BriefClaim] = Field(default_factory=list)
+    present_elements: list[BriefVocabulary] = Field(default_factory=list)
+    missing_elements: list[BriefVocabulary] = Field(default_factory=list)
+    ad_vs_landing_conflicts: list[AdVsLandingConflict] = Field(default_factory=list)
+
 
 class GeneratedAudienceBatchResult(BaseModel):
     audience_personas: list[Persona] = Field(..., description="Exactly 2 distinct audience-derived personas")
@@ -138,20 +172,168 @@ class FixesResult(BaseModel):
     fixes: list[FixSuggestion]
 
 
+class RewriteLLMResult(BaseModel):
+    revised_ad_copy: str | None = None
+    revised_landing_copy: str | None = None
+    changelog: list[ChangelogEntry] = Field(default_factory=list)
+    preserved: list[str] = Field(default_factory=list)
+    needs_real_data: list[str] = Field(default_factory=list)
+
+
 class ClusterMatchResult(BaseModel):
     changes: list[ClusterChange]
+
+
+class RateLimitExceeded(Exception):
+    def __init__(
+        self,
+        kind: Literal["daily", "minute"],
+        retry_after_seconds: int | None = None,
+        message: str = "AI usage limit reached.",
+    ) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.retry_after_seconds = retry_after_seconds
+        self.message = message
+
+
+_TRY_AGAIN_RE = re.compile(
+    r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s|(\d+)ms)?",
+    re.IGNORECASE,
+)
+
+
+def _parse_retry_after_seconds(exc: Exception) -> int | None:
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers:
+        raw_header = headers.get("retry-after")
+        if raw_header is not None:
+            try:
+                return max(1, int(math.ceil(float(raw_header))))
+            except (TypeError, ValueError):
+                pass
+
+    match = _TRY_AGAIN_RE.search(str(exc))
+    if not match:
+        return None
+    hours, minutes, seconds, millis = match.groups()
+    if not any((hours, minutes, seconds, millis)):
+        return None
+    total = 0.0
+    if hours:
+        total += int(hours) * 3600
+    if minutes:
+        total += int(minutes) * 60
+    if seconds:
+        total += float(seconds)
+    if millis:
+        total += int(millis) / 1000.0
+    return max(1, int(math.ceil(total)))
+
+
+_USAGE_TRACKER: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "usage_tracker", default=None
+)
+_USAGE_STAGE: contextvars.ContextVar[str] = contextvars.ContextVar("usage_stage", default="other")
+_USAGE_LOCK = threading.Lock()
+_LAST_REMAINING_DAILY_TOKENS: int | None = None
+_RUN_TOKEN_HISTORY: list[int] = []
+
+
+def _new_usage_tracker() -> dict[str, Any]:
+    return {
+        "stages": {},
+        "total": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    }
+
+
+def _record_usage_and_headers(resp: Any) -> None:
+    global _LAST_REMAINING_DAILY_TOKENS
+    raw_resp = getattr(resp, "_response", None)
+    headers = getattr(resp, "headers", None) or (getattr(raw_resp, "headers", None) if raw_resp else None)
+    if headers:
+        rem = headers.get("x-ratelimit-remaining-tokens")
+        if rem is not None:
+            try:
+                _LAST_REMAINING_DAILY_TOKENS = int(rem)
+            except (TypeError, ValueError):
+                pass
+
+    usage = getattr(resp, "usage", None)
+    if usage is None:
+        return
+    prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion = int(getattr(usage, "completion_tokens", 0) or 0)
+    total = int(getattr(usage, "total_tokens", 0) or (prompt + completion))
+
+    tracker = _USAGE_TRACKER.get()
+    if tracker is None:
+        return
+    stage = _USAGE_STAGE.get()
+    with _USAGE_LOCK:
+        stage_bucket = tracker["stages"].setdefault(
+            stage, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+        )
+        stage_bucket["prompt_tokens"] += prompt
+        stage_bucket["completion_tokens"] += completion
+        stage_bucket["total_tokens"] += total
+        tracker["total"]["prompt_tokens"] += prompt
+        tracker["total"]["completion_tokens"] += completion
+        tracker["total"]["total_tokens"] += total
+
+
+def _finalize_run_usage(run_id: str, tracker: dict[str, Any]) -> dict[str, Any]:
+    total_tokens = tracker["total"]["total_tokens"]
+    if total_tokens > 0:
+        with _USAGE_LOCK:
+            _RUN_TOKEN_HISTORY.append(total_tokens)
+    logger.info(
+        "Run %s token usage: stages=%s total=%s",
+        run_id,
+        json.dumps(tracker["stages"]),
+        json.dumps(tracker["total"]),
+    )
+    return tracker
+
+
+def _get_preflight_warning() -> str | None:
+    if _LAST_REMAINING_DAILY_TOKENS is None or not _RUN_TOKEN_HISTORY:
+        return None
+    avg_tokens = sum(_RUN_TOKEN_HISTORY) / len(_RUN_TOKEN_HISTORY)
+    if _LAST_REMAINING_DAILY_TOKENS < avg_tokens:
+        return (
+            f"Low daily token budget ({_LAST_REMAINING_DAILY_TOKENS:,} remaining vs "
+            f"~{int(avg_tokens):,} avg per run). This run may hit the daily limit midway."
+        )
+    return None
 
 
 def _create_with_retry(kwargs: dict, max_attempts: int = 4):
     for attempt in range(max_attempts):
         try:
-            return _client.chat.completions.create(**kwargs)
+            resp = _client.chat.completions.create(**kwargs)
+            _record_usage_and_headers(resp)
+            return resp
         except groq.RateLimitError as e:
+            msg = str(e)
+            retry_after_seconds = _parse_retry_after_seconds(e)
+            is_daily = "tokens per day" in msg.lower() or (
+                retry_after_seconds is not None and retry_after_seconds > 60
+            )
+            if is_daily:
+                raise RateLimitExceeded(
+                    kind="daily",
+                    retry_after_seconds=retry_after_seconds,
+                    message=msg,
+                ) from e
             if attempt == max_attempts - 1:
-                raise
-            response = getattr(e, "response", None)
-            retry_after = response.headers.get("retry-after") if response else None
-            time.sleep(float(retry_after) if retry_after else 5 * 2**attempt)
+                raise RateLimitExceeded(
+                    kind="minute",
+                    retry_after_seconds=retry_after_seconds,
+                    message=msg,
+                ) from e
+            time.sleep(float(retry_after_seconds) if retry_after_seconds else 5 * 2**attempt)
         except groq.BadRequestError as e:
             if "tool_use_failed" not in str(e) or attempt == max_attempts - 1:
                 raise
@@ -250,6 +432,182 @@ def _call_tool(
 
 
 # ---------------------------------------------------------------------------
+# Stage 0: Campaign Brief
+# ---------------------------------------------------------------------------
+
+_BRIEF_VOCABULARY: tuple[BriefVocabulary, ...] = (
+    "price",
+    "terms",
+    "disclaimer",
+    "proof",
+    "cta",
+    "contact",
+    "brand",
+    "guarantee",
+    "deadline",
+)
+_BRIEF_VOCAB_SET = set(_BRIEF_VOCABULARY)
+
+_CTA_PHRASE_RE = re.compile(
+    r"\b(download now|sign up|get started|learn more|buy now|shop now|try (?:it )?(?:free|now)|"
+    r"claim (?:your|now)|book (?:a )?(?:demo|call)|start (?:now|today|free)|subscribe|join now)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_ad_text_only(campaign: CampaignInput) -> str:
+    parts: list[str] = []
+
+    def _collect(val: Any) -> None:
+        if isinstance(val, str):
+            if val and val != "[ATTACHED_IMAGE]":
+                parts.append(val)
+        elif isinstance(val, list):
+            for item in val:
+                _collect(item)
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                if k in ("image", "images", "image_media_type"):
+                    continue
+                _collect(v)
+
+    _collect(campaign.advertisement_content)
+    return " ".join(parts)
+
+
+def compute_format_constraints(campaign: CampaignInput) -> FormatConstraints:
+    """Compute word/char counts and look up static format limits."""
+    ad_text = _extract_ad_text_only(campaign)
+    words = ad_text.split()
+    return FormatConstraints(
+        format=campaign.ad_format,
+        platform=campaign.platform,
+        word_count=len(words),
+        char_count=len(ad_text),
+        limits=dict(FORMAT_CONSTRAINTS.get(campaign.ad_format, {})),
+    )
+
+
+def _detect_cta_in_code(campaign: CampaignInput, ad_text: str) -> tuple[bool, str | None]:
+    if campaign.ad_format == "cta_banner":
+        btn = str(campaign.advertisement_content.get("button_text", "") or "").strip()
+        if btn:
+            return True, btn
+    match = _CTA_PHRASE_RE.search(ad_text)
+    if match:
+        return True, match.group(0)
+    return False, None
+
+
+def _has_numbers_or_currency(text: str) -> bool:
+    return bool(re.search(r"([$€£₹]|\b(?:USD|EUR|GBP|INR)\b|\d)", text or "", re.IGNORECASE))
+
+
+def _trim_words(text: str, max_words: int) -> str:
+    words = (text or "").strip().split()
+    return " ".join(words[:max_words]) if len(words) > max_words else " ".join(words)
+
+
+def build_brief(campaign: CampaignInput) -> CampaignBrief:
+    """Stage 0: Extract a structured CampaignBrief before persona generation."""
+    ad_text = _extract_ad_text_only(campaign)
+    full_text = _extract_campaign_text(campaign)
+    format_constraints = compute_format_constraints(campaign)
+    cta_present_code, cta_text_code = _detect_cta_in_code(campaign, full_text)
+    has_num_or_curr = _has_numbers_or_currency(full_text)
+    implied_region, _ = infer_primary_region(full_text, campaign.target_audience)
+
+    if MOCK_MODE:
+        return _mock_brief(campaign, format_constraints, cta_present_code, cta_text_code, implied_region)
+
+    lp_text = (campaign.landing_page or "").strip()
+    lp_section = f"--- LANDING PAGE ---\n{lp_text}" if lp_text else "(No landing page text)"
+    user = prompts.BRIEF_USER_TEMPLATE.format(
+        ad_format=campaign.ad_format,
+        platform=campaign.platform,
+        campaign_objective=campaign.campaign_objective,
+        target_audience=campaign.target_audience or "General audience",
+        cta_detected=cta_present_code,
+        has_numbers_or_currency=has_num_or_curr,
+        advertisement=_format_ad_content_for_prompt(campaign),
+        landing_page_section=lp_section,
+    )
+    data = _call_tool(
+        prompts.BRIEF_SYSTEM,
+        user,
+        BriefLLMResult.model_json_schema(),
+        "brief_result",
+        max_tokens=700,
+        temperature=0.1,
+    )
+
+    campaign_norm = _normalize_ws(full_text)
+    ad_norm = _normalize_ws(ad_text)
+    lp_norm = _normalize_ws(lp_text)
+
+    verified_claims: list[BriefClaim] = []
+    for raw_c in (data.get("claims") or [])[:8]:
+        c_text = _trim_words(str(raw_c.get("text", "")), 15)
+        if not c_text:
+            continue
+        if campaign_norm and _normalize_ws(c_text) not in campaign_norm:
+            continue
+        c_type = raw_c.get("type", "factual")
+        if c_type not in ("factual", "superlative", "social_proof", "price", "guarantee", "urgency", "feature"):
+            c_type = "factual"
+        verified_claims.append(
+            BriefClaim(
+                id=f"c{len(verified_claims) + 1}",
+                text=c_text,
+                type=c_type,
+                verifiable_in_text=bool(raw_c.get("verifiable_in_text", False)),
+            )
+        )
+
+    verified_conflicts: list[AdVsLandingConflict] = []
+    if lp_norm:
+        for raw_conf in (data.get("ad_vs_landing_conflicts") or [])[:4]:
+            ad_q = str(raw_conf.get("ad_quote", "")).strip()
+            lp_q = str(raw_conf.get("landing_quote", "")).strip()
+            issue = _trim_words(str(raw_conf.get("issue", "")), 15)
+            if not (ad_q and lp_q and issue):
+                continue
+            if _normalize_ws(ad_q) in ad_norm and _normalize_ws(lp_q) in lp_norm:
+                verified_conflicts.append(
+                    AdVsLandingConflict(ad_quote=ad_q, landing_quote=lp_q, issue=issue)
+                )
+
+    raw_cta_text = data.get("cta_text")
+    cta_text = str(raw_cta_text).strip() if raw_cta_text else cta_text_code
+    cta_present = bool(cta_text) or cta_present_code
+
+    present_set: list[BriefVocabulary] = []
+    for el in data.get("present_elements") or []:
+        if el in _BRIEF_VOCAB_SET and el not in present_set:
+            present_set.append(el)
+    if cta_present and "cta" not in present_set:
+        present_set.append("cta")
+
+    missing_set: list[BriefVocabulary] = []
+    for el in data.get("missing_elements") or []:
+        if el in _BRIEF_VOCAB_SET and el not in present_set and el not in missing_set:
+            missing_set.append(el)
+
+    return CampaignBrief(
+        offer=_trim_words(str(data.get("offer", "")), 25),
+        objective_restated=str(data.get("objective_restated", campaign.campaign_objective)).strip(),
+        tone=_trim_words(str(data.get("tone", "")), 6),
+        cta=BriefCTA(text=cta_text, present=cta_present),
+        claims=verified_claims,
+        present_elements=present_set,
+        missing_elements=missing_set,
+        ad_vs_landing_conflicts=verified_conflicts,
+        format_constraints=format_constraints,
+        implied_region=implied_region,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Stage 1: Persona generation
 # ---------------------------------------------------------------------------
 
@@ -310,7 +668,10 @@ def _enforce_region_policy(
     return out
 
 
-def generate_personas_with_meta(campaign: CampaignInput) -> tuple[list[Persona], str | None, list[str]]:
+def generate_personas_with_meta(
+    campaign: CampaignInput,
+    brief: CampaignBrief | None = None,
+) -> tuple[list[Persona], str | None, list[str]]:
     """Generate 6 audience-derived personas + 1 off_target + 3 contrast personas, plus assumptions."""
     audience_text = (campaign.target_audience or "").strip()
     ad_text = _extract_campaign_text(campaign)
@@ -318,6 +679,8 @@ def generate_personas_with_meta(campaign: CampaignInput) -> tuple[list[Persona],
         audience_text, ad_text=ad_text, objective=campaign.campaign_objective
     )
     primary_region, region_assumption = infer_primary_region(ad_text, audience_text)
+    if brief and brief.implied_region:
+        primary_region = brief.implied_region
     assumptions: list[str] = [region_assumption]
     if audience_assumption:
         assumptions.append(audience_assumption)
@@ -331,20 +694,21 @@ def generate_personas_with_meta(campaign: CampaignInput) -> tuple[list[Persona],
         assigned_bands = [age_bands[i % len(age_bands)] for i in range(6)]
 
     if MOCK_MODE:
-        roster = _mock_generate_personas(audience_text, campaign, assigned_bands, primary_region)
+        roster = _mock_generate_personas(
+            audience_text, campaign, assigned_bands, primary_region, light_mode=DEV_LIGHT_MODE
+        )
     else:
         audience_personas: list[Persona] = []
-        for batch_idx in range(3):
-            existing_names = ", ".join(p.name for p in audience_personas) or "none yet"
-            batch_bands = assigned_bands[batch_idx * 2 : batch_idx * 2 + 2]
+        if DEV_LIGHT_MODE:
+            light_bands = [age_bands[0], age_bands[-1]] if len(age_bands) >= 2 else [age_bands[0], age_bands[0]]
             user = prompts.PERSONA_GEN_AUDIENCE_BATCH_TEMPLATE.format(
                 target_audience=audience_text,
                 campaign_objective=campaign.campaign_objective,
                 platform=campaign.platform,
                 ad_format=campaign.ad_format,
                 primary_region=primary_region,
-                age_bands=", ".join(batch_bands),
-                existing_names=existing_names,
+                age_bands=", ".join(light_bands),
+                existing_names="none yet",
             )
             data = _call_tool(
                 prompts.PERSONA_GEN_SYSTEM,
@@ -356,13 +720,43 @@ def generate_personas_with_meta(campaign: CampaignInput) -> tuple[list[Persona],
             for idx, p in enumerate(data.get("audience_personas", [])[:2]):
                 p_copy = dict(p)
                 p_copy["kind"] = "audience"
-                p_copy.setdefault("id", f"audience_{batch_idx * 2 + idx + 1}")
-                target_band = batch_bands[idx % len(batch_bands)]
+                p_copy.setdefault("id", f"audience_{idx + 1}")
+                target_band = light_bands[idx % len(light_bands)]
                 if not p_copy.get("age_band"):
                     p_copy["age_band"] = target_band
                 if not p_copy.get("age"):
                     p_copy["age"] = age_band_midpoint(p_copy["age_band"])
                 audience_personas.append(Persona(**p_copy))
+        else:
+            for batch_idx in range(3):
+                existing_names = ", ".join(p.name for p in audience_personas) or "none yet"
+                batch_bands = assigned_bands[batch_idx * 2 : batch_idx * 2 + 2]
+                user = prompts.PERSONA_GEN_AUDIENCE_BATCH_TEMPLATE.format(
+                    target_audience=audience_text,
+                    campaign_objective=campaign.campaign_objective,
+                    platform=campaign.platform,
+                    ad_format=campaign.ad_format,
+                    primary_region=primary_region,
+                    age_bands=", ".join(batch_bands),
+                    existing_names=existing_names,
+                )
+                data = _call_tool(
+                    prompts.PERSONA_GEN_SYSTEM,
+                    user,
+                    GeneratedAudienceBatchResult.model_json_schema(),
+                    "generated_audience_batch_result",
+                    max_tokens=700,
+                )
+                for idx, p in enumerate(data.get("audience_personas", [])[:2]):
+                    p_copy = dict(p)
+                    p_copy["kind"] = "audience"
+                    p_copy.setdefault("id", f"audience_{batch_idx * 2 + idx + 1}")
+                    target_band = batch_bands[idx % len(batch_bands)]
+                    if not p_copy.get("age_band"):
+                        p_copy["age_band"] = target_band
+                    if not p_copy.get("age"):
+                        p_copy["age"] = age_band_midpoint(p_copy["age_band"])
+                    audience_personas.append(Persona(**p_copy))
 
         audience_personas = _enforce_region_policy(audience_personas, primary_region)
 
@@ -384,7 +778,10 @@ def generate_personas_with_meta(campaign: CampaignInput) -> tuple[list[Persona],
         off_target_raw.setdefault("id", "off_target")
         off_target_persona = Persona(**off_target_raw)
 
-        contrast = list(FIXED_CONTRAST_PERSONAS) + [build_language_lens_persona(audience_text)]
+        if DEV_LIGHT_MODE:
+            contrast = [FIXED_CONTRAST_PERSONAS[0]]
+        else:
+            contrast = list(FIXED_CONTRAST_PERSONAS) + [build_language_lens_persona(audience_text)]
         roster = audience_personas + contrast + [off_target_persona]
 
     roster = ensure_unique_persona_identities(roster)
@@ -710,12 +1107,30 @@ async def generate_reactions_stream(campaign: CampaignInput, personas: list[Pers
 # Stage 3a & 3b: Clustering & Strengths (parallel)
 # ---------------------------------------------------------------------------
 
-def cluster_confusion(reactions: list[PersonaReaction]) -> tuple[list[ConfusionCluster], list[DisagreementPoint]]:
+def _compact_brief_for_clustering(brief: CampaignBrief | None) -> str:
+    if not brief:
+        return ""
+    compact = {
+        "offer": brief.offer,
+        "claims": [{"id": c.id, "text": c.text, "type": c.type} for c in brief.claims],
+        "missing_elements": brief.missing_elements,
+        "ad_vs_landing_conflicts": [c.model_dump() for c in brief.ad_vs_landing_conflicts],
+    }
+    return "Campaign brief (reference claim_ids where applicable):\n" + json.dumps(compact) + "\n"
+
+
+def cluster_confusion(
+    reactions: list[PersonaReaction],
+    brief: CampaignBrief | None = None,
+) -> tuple[list[ConfusionCluster], list[DisagreementPoint]]:
     if MOCK_MODE:
-        return _mock_clusters(reactions)
+        return _mock_clusters(reactions, brief=brief)
 
     reactions_json = json.dumps([r.model_dump() for r in reactions], indent=2)
-    user = prompts.CLUSTER_USER_TEMPLATE.format(reactions_json=reactions_json)
+    user = prompts.CLUSTER_USER_TEMPLATE.format(
+        reactions_json=reactions_json,
+        brief_section=_compact_brief_for_clustering(brief),
+    )
     data = _call_tool(prompts.CLUSTER_SYSTEM, user, ClusteringResult.model_json_schema(), "clustering_result", max_tokens=700)
 
     clusters = [ConfusionCluster(**c) for c in data.get("clusters", [])]
@@ -873,10 +1288,22 @@ def compute_age_group_breakdown(
     return out
 
 
+def _brief_scoring_facts(brief: CampaignBrief | None) -> str:
+    if not brief:
+        return ""
+    unverifiable_count = sum(1 for c in brief.claims if not c.verifiable_in_text)
+    missing_proof = [el for el in brief.missing_elements if el in ("proof", "terms", "price", "guarantee")]
+    return (
+        f"Campaign brief facts for Claim Evidence: total_claims={len(brief.claims)}, "
+        f"unverifiable_claims={unverifiable_count}, missing_proof_elements={missing_proof}.\n"
+    )
+
+
 def score_dimensions(
     reactions: list[PersonaReaction],
     clusters: list[ConfusionCluster],
     campaign_objective: str = "",
+    brief: CampaignBrief | None = None,
 ) -> list[DimensionScore]:
     code_means = compute_dimension_means(reactions)
     if MOCK_MODE:
@@ -884,6 +1311,7 @@ def score_dimensions(
 
     user = prompts.SCORING_USER_TEMPLATE.format(
         campaign_objective=campaign_objective or "Not specified",
+        brief_facts=_brief_scoring_facts(brief),
         reactions_json=json.dumps([r.model_dump() for r in reactions], indent=2),
         clusters_json=json.dumps([c.model_dump() for c in clusters], indent=2),
     )
@@ -950,6 +1378,75 @@ def _word_in_origin(word_lower: str, orig_words_lower: set[str]) -> bool:
     return False
 
 
+def _sanitize_text_with_placeholders(
+    text: str,
+    orig_lower: str,
+    orig_words: set[str],
+    orig_words_lower: set[str],
+    placeholders: list[str],
+) -> str:
+    """Scan text outside [brackets] for ungrounded digits, years, proper nouns, and capabilities."""
+    parts = re.split(r"(\[[^\]]+\])", text)
+    out_parts: list[str] = []
+
+    for part in parts:
+        if not part:
+            continue
+        if part.startswith("[") and part.endswith("]"):
+            if part not in placeholders:
+                placeholders.append(part)
+            out_parts.append(part)
+            continue
+
+        def _replace_num(match: re.Match[str]) -> str:
+            tok = match.group(0)
+            if tok.lower() in orig_lower or tok.strip("$€£%,.") in orig_words_lower:
+                return tok
+            if tok.startswith(("$", "€", "£")):
+                ph = "[price]"
+            elif tok.endswith("%"):
+                ph = "[percentage]"
+            elif re.fullmatch(r"(19|20)\d{2}", tok):
+                ph = "[year]"
+            else:
+                ph = "[number]"
+            if ph not in placeholders:
+                placeholders.append(ph)
+            return ph
+
+        part_nums = re.sub(r"[$€£]?\d[\d,]*(?:\.\d+)?%?", _replace_num, part)
+
+        def _replace_capability(match: re.Match[str]) -> str:
+            word = match.group(0)
+            if word.lower() in _CAPABILITY_TERMS and not _word_in_origin(word.lower(), orig_words_lower):
+                ph = "[product capability]"
+                if ph not in placeholders:
+                    placeholders.append(ph)
+                return ph
+            return word
+
+        part_caps = re.sub(r"\b[A-Za-z]{2,}\b", _replace_capability, part_nums)
+
+        def _replace_proper(match: re.Match[str]) -> str:
+            word = match.group(0)
+            start = match.start()
+            prefix = part_caps[:start]
+            is_sentence_start = not prefix.strip() or bool(re.search(r"[.!?:\n]\s*$", prefix))
+            if is_sentence_start:
+                return word
+            if word in _COMMON_CAPS_ALLOWLIST or word in orig_words or word.lower() in orig_words_lower:
+                return word
+            ph = "[name/brand]"
+            if ph not in placeholders:
+                placeholders.append(ph)
+            return ph
+
+        part_clean = re.sub(r"\b[A-Z][a-zA-Z0-9]{2,}\b", _replace_proper, part_caps)
+        out_parts.append(part_clean)
+
+    return "".join(out_parts)
+
+
 def sanitize_fix_suggestions(
     fixes: list[FixSuggestion],
     campaign: CampaignInput,
@@ -966,91 +1463,302 @@ def sanitize_fix_suggestions(
     sanitized: list[FixSuggestion] = []
     for fix in fixes:
         placeholders: list[str] = list(fix.needs_real_data or [])
-        parts = re.split(r"(\[[^\]]+\])", fix.suggestion)
-        out_parts: list[str] = []
-
-        for part in parts:
-            if not part:
-                continue
-            if part.startswith("[") and part.endswith("]"):
-                if part not in placeholders:
-                    placeholders.append(part)
-                out_parts.append(part)
-                continue
-
-            # Replace ungrounded prices/percentages/years/numbers
-            def _replace_num(match: re.Match[str]) -> str:
-                tok = match.group(0)
-                if tok.lower() in orig_lower or tok.strip("$€£%,.") in orig_words_lower:
-                    return tok
-                if tok.startswith(("$", "€", "£")):
-                    ph = "[price]"
-                elif tok.endswith("%"):
-                    ph = "[percentage]"
-                elif re.fullmatch(r"(19|20)\d{2}", tok):
-                    ph = "[year]"
-                else:
-                    ph = "[number]"
-                if ph not in placeholders:
-                    placeholders.append(ph)
-                return ph
-
-            part_nums = re.sub(r"[$€£]?\d[\d,]*(?:\.\d+)?%?", _replace_num, part)
-
-            # Replace ungrounded product-capability verbs/nouns
-            def _replace_capability(match: re.Match[str]) -> str:
-                word = match.group(0)
-                if word.lower() in _CAPABILITY_TERMS and not _word_in_origin(word.lower(), orig_words_lower):
-                    ph = "[product capability]"
-                    if ph not in placeholders:
-                        placeholders.append(ph)
-                    return ph
-                return word
-
-            part_caps = re.sub(r"\b[A-Za-z]{2,}\b", _replace_capability, part_nums)
-
-            # Replace ungrounded capitalized proper nouns (not sentence-initial)
-            def _replace_proper(match: re.Match[str]) -> str:
-                word = match.group(0)
-                start = match.start()
-                prefix = part_caps[:start]
-                is_sentence_start = not prefix.strip() or bool(re.search(r"[.!?:\n]\s*$", prefix))
-                if is_sentence_start:
-                    return word
-                if word in _COMMON_CAPS_ALLOWLIST or word in orig_words or word.lower() in orig_words_lower:
-                    return word
-                ph = "[name/brand]"
-                if ph not in placeholders:
-                    placeholders.append(ph)
-                return ph
-
-            part_clean = re.sub(r"\b[A-Z][a-zA-Z0-9]{2,}\b", _replace_proper, part_caps)
-            out_parts.append(part_clean)
-
+        cleaned = _sanitize_text_with_placeholders(
+            fix.suggestion, orig_lower, orig_words, orig_words_lower, placeholders
+        )
         deduped = list(dict.fromkeys(placeholders))
         sanitized.append(
-            fix.model_copy(update={"suggestion": "".join(out_parts), "needs_real_data": deduped})
+            fix.model_copy(update={"suggestion": cleaned, "needs_real_data": deduped})
         )
     return sanitized
 
 
-def suggest_fixes(campaign: CampaignInput, clusters: list[ConfusionCluster]) -> list[FixSuggestion]:
-    if MOCK_MODE:
-        return sanitize_fix_suggestions(_mock_fixes(clusters), campaign)
+_SEVERITY_WEIGHT: dict[str, int] = {"high": 3, "medium": 2, "low": 1}
+_HIGH_VALUE_MISSING: tuple[BriefVocabulary, ...] = ("price", "terms", "proof", "cta")
+_MISSING_ELEMENT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "price": ("pric", "cost", "fee", "$", "free"),
+    "terms": ("term", "condition", "lock-in", "cancel"),
+    "proof": ("proof", "claim", "verif", "number", "data", "evidence"),
+    "cta": ("cta", "call to action", "button", "next step"),
+}
 
-    relevant = [c for c in clusters if c.severity in ("medium", "high")]
-    if not relevant:
-        return []
+
+def diagnose_issues(
+    clusters: list[ConfusionCluster],
+    brief: CampaignBrief | None = None,
+    personas: list[Persona] | None = None,
+) -> list[DiagnosedIssue]:
+    """Build top-5 ranked issues from clusters and CampaignBrief (no LLM)."""
+    audience_ids = {p.id for p in (personas or []) if p.kind == "audience"}
+
+    def _aud_count(raised_by: list[str]) -> int:
+        if audience_ids:
+            return sum(1 for pid in raised_by if pid in audience_ids)
+        return sum(1 for pid in raised_by if pid not in ("claim_skeptic", "competitor_loyalist", "language_lens", "off_target"))
+
+    # Merge clusters sharing any claim_id via connected components
+    n = len(clusters)
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    claim_owner: dict[str, int] = {}
+    for idx, c in enumerate(clusters):
+        for cid in c.claim_ids:
+            if cid in claim_owner:
+                union(idx, claim_owner[cid])
+            else:
+                claim_owner[cid] = idx
+
+    groups: dict[int, list[ConfusionCluster]] = {}
+    for idx, c in enumerate(clusters):
+        groups.setdefault(find(idx), []).append(c)
+
+    raw_issues: list[DiagnosedIssue] = []
+    for grp in groups.values():
+        grp_sorted = sorted(grp, key=lambda c: _SEVERITY_WEIGHT.get(c.severity, 1), reverse=True)
+        top_c = grp_sorted[0]
+        sev = top_c.severity if top_c.severity in _SEVERITY_WEIGHT else "medium"
+        raised_union = list(dict.fromkeys(pid for c in grp for pid in c.raised_by))
+        claim_union = list(dict.fromkeys(cid for c in grp for cid in c.claim_ids))
+        aud_cnt = _aud_count(raised_union)
+        weight = _SEVERITY_WEIGHT.get(sev, 2)
+        raw_issues.append(
+            DiagnosedIssue(
+                issue_id="",
+                label=top_c.label,
+                severity=sev,  # type: ignore[arg-type]
+                audience_count=aud_cnt,
+                claim_ids=claim_union,
+                source="cluster",
+                score=weight * max(1, aud_cnt) if aud_cnt > 0 else weight,
+            )
+        )
+
+    covered_text = " ".join(f"{c.label} {c.description}".lower() for c in clusters)
+    if brief:
+        for conf in brief.ad_vs_landing_conflicts:
+            raw_issues.append(
+                DiagnosedIssue(
+                    issue_id="",
+                    label=f"Ad vs. landing conflict: {conf.issue}",
+                    severity="high",
+                    audience_count=1,
+                    claim_ids=[],
+                    source="conflict",
+                    score=3,
+                )
+            )
+        for el in brief.missing_elements:
+            if el not in _HIGH_VALUE_MISSING:
+                continue
+            kws = _MISSING_ELEMENT_KEYWORDS.get(el, (el,))
+            if any(k in covered_text for k in kws):
+                continue
+            raw_issues.append(
+                DiagnosedIssue(
+                    issue_id="",
+                    label=f"Missing {el}",
+                    severity="medium",
+                    audience_count=1,
+                    claim_ids=[],
+                    source="missing_element",
+                    score=2,
+                )
+            )
+
+    raw_issues.sort(key=lambda i: (i.score, _SEVERITY_WEIGHT.get(i.severity, 1)), reverse=True)
+    top5 = raw_issues[:5]
+    return [issue.model_copy(update={"issue_id": f"iss_{idx + 1}"}) for idx, issue in enumerate(top5)]
+
+
+def _derive_legacy_fixes(
+    rewrite: RewriteResult,
+    issues: list[DiagnosedIssue],
+) -> list[FixSuggestion]:
+    issue_map = {i.issue_id: i.label for i in issues}
+    fixes: list[FixSuggestion] = []
+    for entry in rewrite.changelog:
+        fixes.append(
+            FixSuggestion(
+                target=entry.location,
+                issue=issue_map.get(entry.issue_id, entry.issue_id),
+                suggestion=entry.after,
+                rationale=entry.why,
+                needs_real_data=[ph for ph in rewrite.needs_real_data if ph in entry.after],
+            )
+        )
+    return fixes
+
+
+def _check_length_budget(
+    revised_ad_copy: str | None,
+    original_words: int,
+    brief: CampaignBrief | None,
+) -> tuple[int, bool]:
+    revised_words = len((revised_ad_copy or "").split())
+    if not revised_ad_copy:
+        return 0, False
+    max_words = max(int(original_words * 1.15), original_words + 5) if original_words > 0 else 150
+    over = revised_words > max_words
+    if brief and brief.format_constraints.limits:
+        limits = brief.format_constraints.limits
+        rec_words = limits.get("recommended_max_words")
+        if rec_words and revised_words > rec_words:
+            over = True
+        head_max = limits.get("headline_max_chars")
+        if head_max and brief.format_constraints.format == "search_ad":
+            first_line = revised_ad_copy.splitlines()[0] if revised_ad_copy.splitlines() else revised_ad_copy
+            if len(first_line) > head_max:
+                over = True
+    return revised_words, over
+
+
+def _validate_rewrite_result(
+    raw: RewriteLLMResult,
+    campaign: CampaignInput,
+    mode: Literal["text_rewrite", "direction_notes"],
+    original_words: int,
+    brief: CampaignBrief | None,
+    strengths: list[StrengthPoint] | None,
+) -> RewriteResult:
+    orig_full = _extract_campaign_text(campaign)
+    orig_full_norm = _normalize_ws(orig_full)
+    orig_lower = orig_full.lower()
+    orig_words_set = set(re.findall(r"[A-Za-z0-9]+", orig_full))
+    orig_words_lower = {w.lower() for w in orig_words_set}
+
+    placeholders: list[str] = list(raw.needs_real_data or [])
+    rev_ad = raw.revised_ad_copy
+    rev_lp = raw.revised_landing_copy
+
+    if mode == "text_rewrite" and rev_ad is not None:
+        rev_ad = _sanitize_text_with_placeholders(
+            rev_ad, orig_lower, orig_words_set, orig_words_lower, placeholders
+        )
+    if mode == "text_rewrite" and rev_lp is not None:
+        rev_lp = _sanitize_text_with_placeholders(
+            rev_lp, orig_lower, orig_words_set, orig_words_lower, placeholders
+        )
+
+    cleaned_changelog: list[ChangelogEntry] = []
+    unverified_count = 0
+    for entry in raw.changelog:
+        cleaned_after = _sanitize_text_with_placeholders(
+            entry.after, orig_lower, orig_words_set, orig_words_lower, placeholders
+        )
+        is_unverified = False
+        if mode == "text_rewrite":
+            before_norm = _normalize_ws(entry.before)
+            if not before_norm or before_norm not in orig_full_norm:
+                is_unverified = True
+                unverified_count += 1
+        cleaned_changelog.append(
+            entry.model_copy(update={"after": cleaned_after, "unverified": is_unverified})
+        )
+
+    warnings: list[str] = []
+    if unverified_count:
+        warnings.append(f"{unverified_count} changelog item(s) could not be matched to an exact quote in the original copy.")
+
+    if mode == "text_rewrite" and strengths and rev_ad:
+        rev_combined_norm = _normalize_ws(f"{rev_ad} {rev_lp or ''}")
+        for st in strengths:
+            el_norm = _normalize_ws(st.element)
+            sig_tokens = _significant_tokens(st.element)
+            found = bool(el_norm and el_norm in rev_combined_norm) or (
+                len(sig_tokens) >= 2 and sum(1 for t in sig_tokens if t in rev_combined_norm) >= 2
+            )
+            if not found:
+                warnings.append(f"Strength '{st.element}' may not be preserved verbatim in the revised copy.")
+
+    revised_words, over_budget = _check_length_budget(rev_ad, original_words, brief)
+    return RewriteResult(
+        mode=mode,
+        revised_ad_copy=rev_ad if mode == "text_rewrite" else None,
+        revised_landing_copy=rev_lp if (mode == "text_rewrite" and campaign.landing_page) else None,
+        changelog=cleaned_changelog,
+        preserved=raw.preserved,
+        needs_real_data=list(dict.fromkeys(placeholders)),
+        budget=RewriteBudget(original_words=original_words, revised_words=revised_words),
+        over_budget=over_budget,
+        warnings=warnings,
+    )
+
+
+def suggest_fixes(
+    campaign: CampaignInput,
+    clusters: list[ConfusionCluster],
+    brief: CampaignBrief | None = None,
+    strengths: list[StrengthPoint] | None = None,
+    issues: list[DiagnosedIssue] | None = None,
+) -> tuple[list[FixSuggestion], RewriteResult | None]:
+    if issues is None:
+        issues = diagnose_issues(clusters, brief)
+    if not issues and not any(c.severity in ("medium", "high") for c in clusters):
+        return [], None
+
+    mode: Literal["text_rewrite", "direction_notes"] = (
+        "direction_notes" if campaign.ad_format in ("single_image", "carousel", "video") else "text_rewrite"
+    )
+    original_words = len(_extract_ad_text_only(campaign).split())
+
+    if MOCK_MODE:
+        rewrite = _mock_rewrite(campaign, issues, brief, strengths or [], mode, original_words)
+        validated = _validate_rewrite_result(
+            RewriteLLMResult(
+                revised_ad_copy=rewrite.revised_ad_copy,
+                revised_landing_copy=rewrite.revised_landing_copy,
+                changelog=rewrite.changelog,
+                preserved=rewrite.preserved,
+                needs_real_data=rewrite.needs_real_data,
+            ),
+            campaign,
+            mode,
+            original_words,
+            brief,
+            strengths,
+        )
+        return _derive_legacy_fixes(validated, issues), validated
 
     ad_text = _format_ad_content_for_prompt(campaign)
-    user = prompts.FIX_USER_TEMPLATE.format(
-        clusters_json=json.dumps([c.model_dump() for c in relevant], indent=2),
-        advertisement=ad_text,
-        landing_page=campaign.landing_page or "(No landing page)",
-    )
-    data = _call_tool(prompts.FIX_SYSTEM, user, FixesResult.model_json_schema(), "fixes_result", max_tokens=700)
-    raw_fixes = [FixSuggestion(**f) for f in data.get("fixes", [])]
-    return sanitize_fix_suggestions(raw_fixes, campaign)
+    constraints_json = json.dumps(brief.format_constraints.model_dump() if brief else {"format": campaign.ad_format, "word_count": original_words})
+    issues_json = json.dumps([i.model_dump() for i in issues])
+    strengths_json = json.dumps([{"element": s.element, "keep_note": s.keep_note} for s in (strengths or [])])
+
+    def _call_rewrite(shorten_instruction: str = "") -> RewriteLLMResult:
+        user = prompts.FIX_USER_TEMPLATE.format(
+            mode=mode,
+            tone=brief.tone if brief else "Preserve original tone",
+            format_constraints_json=constraints_json,
+            issues_json=issues_json,
+            strengths_json=strengths_json,
+            advertisement=ad_text,
+            landing_page=campaign.landing_page or "(No landing page)",
+            shorten_instruction=shorten_instruction,
+        )
+        data = _call_tool(prompts.FIX_SYSTEM, user, RewriteLLMResult.model_json_schema(), "rewrite_result", max_tokens=700)
+        return RewriteLLMResult(**data)
+
+    raw = _call_rewrite()
+    rewrite = _validate_rewrite_result(raw, campaign, mode, original_words, brief, strengths)
+    if rewrite.over_budget and mode == "text_rewrite":
+        max_allowed = max(int(original_words * 1.15), original_words + 5)
+        raw_retry = _call_rewrite(
+            f"\nIMPORTANT: Previous draft was {rewrite.budget.revised_words} words. Shorten revised_ad_copy to <= {max_allowed} words while preserving strengths."
+        )
+        rewrite = _validate_rewrite_result(raw_retry, campaign, mode, original_words, brief, strengths)
+
+    return _derive_legacy_fixes(rewrite, issues), rewrite
 
 
 # ---------------------------------------------------------------------------
@@ -1106,23 +1814,41 @@ def _run_evaluation_with_personas(
     run_id: str,
     audience_assumption: str | None = None,
     assumptions: list[str] | None = None,
+    brief: CampaignBrief | None = None,
 ) -> CrashTestResult:
+    if brief is None:
+        _USAGE_STAGE.set("brief")
+        brief = build_brief(campaign)
+    _USAGE_STAGE.set("reactions")
     reactions = generate_reactions(campaign, personas)
+
+    def _run_clusters() -> tuple[list[ConfusionCluster], list[DisagreementPoint]]:
+        _USAGE_STAGE.set("clustering")
+        return cluster_confusion(reactions, brief)
+
+    def _run_strengths() -> list[StrengthPoint]:
+        _USAGE_STAGE.set("strengths")
+        return identify_strengths(reactions)
+
     with ThreadPoolExecutor(max_workers=2) as pool:
-        f_clusters = pool.submit(cluster_confusion, reactions)
-        f_strengths = pool.submit(identify_strengths, reactions)
+        f_clusters = pool.submit(contextvars.copy_context().run, _run_clusters)
+        f_strengths = pool.submit(contextvars.copy_context().run, _run_strengths)
         clusters, disagreements = f_clusters.result()
         strengths = f_strengths.result()
 
     audience_reactions = _audience_only_reactions(reactions, personas) or reactions
     headline_metrics = compute_headline_metrics(reactions, personas)
     age_group_breakdown = compute_age_group_breakdown(personas, reactions, clusters)
-    scores = score_dimensions(audience_reactions, clusters, campaign.campaign_objective)
-    fixes = suggest_fixes(campaign, clusters)
+    _USAGE_STAGE.set("scoring")
+    scores = score_dimensions(audience_reactions, clusters, campaign.campaign_objective, brief=brief)
+    issues = diagnose_issues(clusters, brief, personas=personas)
+    _USAGE_STAGE.set("fixes")
+    fixes, rewrite = suggest_fixes(campaign, clusters, brief=brief, strengths=strengths, issues=issues)
     summary = _build_summary(clusters, reactions, personas)
 
     return CrashTestResult(
         run_id=run_id,
+        brief=brief,
         personas=personas,
         reactions=reactions,
         confusion_clusters=clusters,
@@ -1130,32 +1856,63 @@ def _run_evaluation_with_personas(
         strengths=strengths,
         headline_metrics=headline_metrics,
         scores=scores,
+        issues=issues,
+        rewrite=rewrite,
         fixes=fixes,
         summary=summary,
         age_group_breakdown=age_group_breakdown,
         audience_assumption=audience_assumption,
         assumptions=assumptions or [],
+        light_mode=DEV_LIGHT_MODE,
     )
 
 
 def run_crash_test(campaign: CampaignInput) -> CrashTestResult:
     run_id = str(uuid.uuid4())
-    personas, audience_assumption, assumptions = generate_personas_with_meta(campaign)
-    result = _run_evaluation_with_personas(
-        campaign,
-        personas,
-        run_id,
-        audience_assumption=audience_assumption,
-        assumptions=assumptions,
-    )
-    save_run(run_id, personas, campaign, result)
-    return result
+    tracker = _new_usage_tracker()
+    token = _USAGE_TRACKER.set(tracker)
+    try:
+        _USAGE_STAGE.set("brief")
+        brief = build_brief(campaign)
+        _USAGE_STAGE.set("personas")
+        personas, audience_assumption, assumptions = generate_personas_with_meta(campaign, brief=brief)
+        result = _run_evaluation_with_personas(
+            campaign,
+            personas,
+            run_id,
+            audience_assumption=audience_assumption,
+            assumptions=assumptions,
+            brief=brief,
+        )
+        save_run(run_id, personas, campaign, result, brief=brief)
+        return result
+    finally:
+        _finalize_run_usage(run_id, tracker)
+        _USAGE_TRACKER.reset(token)
 
 
 def _format_stage_error(exc: Exception) -> str:
+    if isinstance(exc, RateLimitExceeded):
+        return exc.message
     if not MOCK_MODE and isinstance(exc, groq.RateLimitError):
         return "Rate limit hit. Wait a minute and retry, or switch model."
     return str(exc)
+
+
+def _stage_error_event(stage: str, exc: Exception) -> dict[str, Any]:
+    if isinstance(exc, RateLimitExceeded):
+        return {
+            "type": "stage_error",
+            "stage": stage,
+            "kind": "rate_limit",
+            "retry_after_seconds": exc.retry_after_seconds,
+            "message": exc.message,
+        }
+    return {
+        "type": "stage_error",
+        "stage": stage,
+        "message": _format_stage_error(exc),
+    }
 
 
 async def _stream_analysis_stages(
@@ -1165,25 +1922,34 @@ async def _stream_analysis_stages(
     reactions: list[PersonaReaction],
     audience_assumption: str | None = None,
     assumptions: list[str] | None = None,
+    brief: CampaignBrief | None = None,
+    usage_tracker: dict[str, Any] | None = None,
 ):
+    tracker = usage_tracker or _new_usage_tracker()
     clusters: list[ConfusionCluster] = []
     disagreements: list[DisagreementPoint] = []
     strengths: list[StrengthPoint] = []
     scores: list[DimensionScore] = []
+    issues: list[DiagnosedIssue] = []
+    rewrite: RewriteResult | None = None
     fixes: list[FixSuggestion] = []
 
+    def _run_clusters():
+        _USAGE_STAGE.set("clustering")
+        return cluster_confusion(reactions, brief)
+
+    def _run_strengths():
+        _USAGE_STAGE.set("strengths")
+        return identify_strengths(reactions)
+
     cluster_res, strengths_res = await asyncio.gather(
-        asyncio.to_thread(cluster_confusion, reactions),
-        asyncio.to_thread(identify_strengths, reactions),
+        asyncio.to_thread(_run_clusters),
+        asyncio.to_thread(_run_strengths),
         return_exceptions=True,
     )
 
     if isinstance(cluster_res, Exception):
-        yield {
-            "type": "stage_error",
-            "stage": "clustering",
-            "message": _format_stage_error(cluster_res),
-        }
+        yield _stage_error_event("clustering", cluster_res)
     else:
         clusters, disagreements = cluster_res
         yield {
@@ -1195,11 +1961,7 @@ async def _stream_analysis_stages(
         }
 
     if isinstance(strengths_res, Exception):
-        yield {
-            "type": "stage_error",
-            "stage": "strengths",
-            "message": _format_stage_error(strengths_res),
-        }
+        yield _stage_error_event("strengths", strengths_res)
     else:
         strengths = strengths_res
         yield {"type": "strengths", "data": {"strengths": [s.model_dump() for s in strengths]}}
@@ -1217,29 +1979,39 @@ async def _stream_analysis_stages(
     }
 
     audience_reactions = _audience_only_reactions(reactions, personas) or reactions
-    try:
-        scores = await asyncio.to_thread(score_dimensions, audience_reactions, clusters, campaign.campaign_objective)
-        yield {"type": "scores", "data": {"scores": [s.model_dump() for s in scores]}}
-    except Exception as exc:
-        yield {
-            "type": "stage_error",
-            "stage": "scoring",
-            "message": _format_stage_error(exc),
-        }
+    def _run_scoring():
+        _USAGE_STAGE.set("scoring")
+        return score_dimensions(audience_reactions, clusters, campaign.campaign_objective, brief)
 
     try:
-        fixes = await asyncio.to_thread(suggest_fixes, campaign, clusters)
-        yield {"type": "fixes", "data": {"fixes": [f.model_dump() for f in fixes]}}
+        scores = await asyncio.to_thread(_run_scoring)
+        yield {"type": "scores", "data": {"scores": [s.model_dump() for s in scores]}}
     except Exception as exc:
+        yield _stage_error_event("scoring", exc)
+
+    issues = diagnose_issues(clusters, brief, personas=personas)
+    yield {"type": "issues", "data": {"issues": [i.model_dump() for i in issues]}}
+
+    def _run_fixes():
+        _USAGE_STAGE.set("fixes")
+        return suggest_fixes(campaign, clusters, brief, strengths, issues)
+
+    try:
+        fixes, rewrite = await asyncio.to_thread(_run_fixes)
         yield {
-            "type": "stage_error",
-            "stage": "fixes",
-            "message": _format_stage_error(exc),
+            "type": "fixes",
+            "data": {
+                "fixes": [f.model_dump() for f in fixes],
+                "rewrite": rewrite.model_dump() if rewrite else None,
+            },
         }
+    except Exception as exc:
+        yield _stage_error_event("fixes", exc)
 
     summary = _build_summary(clusters, reactions, personas)
     result = CrashTestResult(
         run_id=run_id,
+        brief=brief,
         personas=personas,
         reactions=reactions,
         confusion_clusters=clusters,
@@ -1247,41 +2019,91 @@ async def _stream_analysis_stages(
         strengths=strengths,
         headline_metrics=headline_metrics,
         scores=scores,
+        issues=issues,
+        rewrite=rewrite,
         fixes=fixes,
         summary=summary,
         age_group_breakdown=age_group_breakdown,
         audience_assumption=audience_assumption,
         assumptions=assumptions or [],
+        light_mode=DEV_LIGHT_MODE,
     )
-    save_run(run_id, personas, campaign, result, reactions=reactions)
-    yield {"type": "done", "data": {"summary": summary, "run_id": run_id}}
+    save_run(run_id, personas, campaign, result, reactions=reactions, brief=brief)
+    usage_summary = _finalize_run_usage(run_id, tracker)
+    done_data: dict[str, Any] = {"summary": summary, "run_id": run_id}
+    if DEBUG_USAGE:
+        done_data["usage"] = usage_summary
+    yield {"type": "done", "data": done_data}
 
 
 async def run_crash_test_stream(campaign: CampaignInput):
     run_id = str(uuid.uuid4())
-    personas, audience_assumption, assumptions = await asyncio.to_thread(generate_personas_with_meta, campaign)
-    for p in personas:
-        yield {"type": "persona", "data": p.model_dump()}
-        if MOCK_MODE:
-            await asyncio.sleep(0.08)
+    tracker = _new_usage_tracker()
+    token = _USAGE_TRACKER.set(tracker)
+    preflight_warning = _get_preflight_warning()
+    start_data: dict[str, Any] = {"run_id": run_id, "light_mode": DEV_LIGHT_MODE}
+    if preflight_warning:
+        start_data["warning"] = preflight_warning
+    yield {"type": "start", "data": start_data}
 
-    reactions: list[PersonaReaction] = []
-    async for reaction in generate_reactions_stream(campaign, personas):
-        reactions.append(reaction)
-        yield {"type": "reaction", "data": reaction.model_dump()}
+    completed_analysis = False
+    try:
+        def _run_brief():
+            _USAGE_STAGE.set("brief")
+            return build_brief(campaign)
 
-    # Persist reactions immediately so analysis can be retried if any later stage fails.
-    save_run(run_id, personas, campaign, result=None, reactions=reactions)
+        try:
+            brief = await asyncio.to_thread(_run_brief)
+        except RateLimitExceeded as exc:
+            yield _stage_error_event("brief", exc)
+            return
+        yield {"type": "brief", "data": brief.model_dump()}
 
-    async for event in _stream_analysis_stages(
-        run_id,
-        campaign,
-        personas,
-        reactions,
-        audience_assumption=audience_assumption,
-        assumptions=assumptions,
-    ):
-        yield event
+        def _run_personas():
+            _USAGE_STAGE.set("personas")
+            return generate_personas_with_meta(campaign, brief)
+
+        try:
+            personas, audience_assumption, assumptions = await asyncio.to_thread(_run_personas)
+        except RateLimitExceeded as exc:
+            yield _stage_error_event("personas", exc)
+            return
+        for p in personas:
+            yield {"type": "persona", "data": p.model_dump()}
+            if MOCK_MODE:
+                await asyncio.sleep(0.08)
+
+        reactions: list[PersonaReaction] = []
+        _USAGE_STAGE.set("reactions")
+        try:
+            async for reaction in generate_reactions_stream(campaign, personas):
+                reactions.append(reaction)
+                yield {"type": "reaction", "data": reaction.model_dump()}
+        except RateLimitExceeded as exc:
+            if reactions:
+                save_run(run_id, personas, campaign, result=None, reactions=reactions, brief=brief)
+            yield _stage_error_event("reactions", exc)
+            return
+
+        # Persist reactions immediately so analysis can be retried if any later stage fails.
+        save_run(run_id, personas, campaign, result=None, reactions=reactions, brief=brief)
+
+        async for event in _stream_analysis_stages(
+            run_id,
+            campaign,
+            personas,
+            reactions,
+            audience_assumption=audience_assumption,
+            assumptions=assumptions,
+            brief=brief,
+            usage_tracker=tracker,
+        ):
+            yield event
+        completed_analysis = True
+    finally:
+        if not completed_analysis:
+            _finalize_run_usage(run_id, tracker)
+        _USAGE_TRACKER.reset(token)
 
 
 async def retry_analysis_stream(run_id: str):
@@ -1294,18 +2116,28 @@ async def retry_analysis_stream(run_id: str):
     reactions: list[PersonaReaction] = entry.get("reactions") or (
         entry["result"].reactions if entry.get("result") else []
     )
+    brief: CampaignBrief | None = entry.get("brief") or (
+        entry["result"].brief if entry.get("result") else None
+    )
     audience_assumption = entry["result"].audience_assumption if entry.get("result") else None
     assumptions = entry["result"].assumptions if entry.get("result") else []
 
-    async for event in _stream_analysis_stages(
-        run_id,
-        campaign,
-        personas,
-        reactions,
-        audience_assumption=audience_assumption,
-        assumptions=assumptions,
-    ):
-        yield event
+    tracker = _new_usage_tracker()
+    token = _USAGE_TRACKER.set(tracker)
+    try:
+        async for event in _stream_analysis_stages(
+            run_id,
+            campaign,
+            personas,
+            reactions,
+            audience_assumption=audience_assumption,
+            assumptions=assumptions,
+            brief=brief,
+            usage_tracker=tracker,
+        ):
+            yield event
+    finally:
+        _USAGE_TRACKER.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -1334,67 +2166,183 @@ def match_clusters(
     return [ClusterChange(**c) for c in data.get("changes", [])]
 
 
-def retest_campaign(run_id: str, revised_input: CampaignInput) -> RetestResult:
+def _diff_claims(before_brief: CampaignBrief | None, after_brief: CampaignBrief | None) -> ClaimsDiff | None:
+    if not before_brief and not after_brief:
+        return None
+    before_claims = {c.text: _normalize_ws(c.text) for c in (before_brief.claims if before_brief else [])}
+    after_claims = {c.text: _normalize_ws(c.text) for c in (after_brief.claims if after_brief else [])}
+    before_norm_set = set(before_claims.values())
+    after_norm_set = set(after_claims.values())
+    added = [text for text, norm in after_claims.items() if norm not in before_norm_set]
+    removed = [text for text, norm in before_claims.items() if norm not in after_norm_set]
+    return ClaimsDiff(added=added, removed=removed)
+
+
+def retest_campaign(
+    run_id: str,
+    revised_input: CampaignInput,
+    include_stress_tests: bool = False,
+) -> RetestResult:
     entry = get_run(run_id)
     if not entry:
         raise KeyError(f"Run {run_id} not found or expired")
 
-    personas: list[Persona] = entry["personas"]
+    all_personas: list[Persona] = entry["personas"]
+    if include_stress_tests:
+        retest_personas = all_personas
+        included_kinds = [
+            k for k in ("audience", "contrast", "off_target")
+            if any(p.kind == k for p in retest_personas)
+        ]
+    else:
+        audience_only = [p for p in all_personas if p.kind == "audience"]
+        retest_personas = audience_only or all_personas
+        included_kinds = ["audience"] if audience_only else [
+            k for k in ("audience", "contrast", "off_target")
+            if any(p.kind == k for p in retest_personas)
+        ]
+
     before_result: CrashTestResult = entry["result"]
+    before_brief = before_result.brief or entry.get("brief")
 
-    after_result = _run_evaluation_with_personas(
-        revised_input,
-        personas,
-        run_id,
-        audience_assumption=before_result.audience_assumption,
-        assumptions=before_result.assumptions,
-    )
-
-    before_scores_map = {s.dimension: s.score for s in before_result.scores}
-    score_deltas = [
-        ScoreDelta(
-            dimension=s.dimension,
-            before=before_scores_map.get(s.dimension, s.score),
-            after=s.score,
-            change=round(s.score - before_scores_map.get(s.dimension, s.score), 1),
-            reason_after=s.reason,
+    tracker = _new_usage_tracker()
+    token = _USAGE_TRACKER.set(tracker)
+    try:
+        _USAGE_STAGE.set("brief")
+        after_brief = build_brief(revised_input)
+        after_result = _run_evaluation_with_personas(
+            revised_input,
+            retest_personas,
+            run_id,
+            audience_assumption=before_result.audience_assumption,
+            assumptions=before_result.assumptions,
+            brief=after_brief,
         )
-        for s in after_result.scores
-    ]
 
-    bh = before_result.headline_metrics or compute_headline_metrics(before_result.reactions, personas)
-    ah = after_result.headline_metrics or compute_headline_metrics(after_result.reactions, personas)
-    headline_delta = HeadlineDelta(
-        stop_rate_before=bh.stop_rate,
-        stop_rate_after=ah.stop_rate,
-        stop_rate_change=round(ah.stop_rate - bh.stop_rate, 2),
-        continue_rate_before=bh.continue_rate,
-        continue_rate_after=ah.continue_rate,
-        continue_rate_change=round(ah.continue_rate - bh.continue_rate, 2),
-        trust_before=bh.trust_distribution,
-        trust_after=ah.trust_distribution,
-    )
+        before_scores_map = {s.dimension: s.score for s in before_result.scores}
+        score_deltas = [
+            ScoreDelta(
+                dimension=s.dimension,
+                before=before_scores_map.get(s.dimension, s.score),
+                after=s.score,
+                change=round(s.score - before_scores_map.get(s.dimension, s.score), 1),
+                reason_after=s.reason,
+            )
+            for s in after_result.scores
+        ]
 
-    cluster_changes = match_clusters(before_result.confusion_clusters, after_result.confusion_clusters)
-    delta = RetestDelta(
-        score_deltas=score_deltas,
-        headline_delta=headline_delta,
-        cluster_changes=cluster_changes,
-    )
+        bh = before_result.headline_metrics or compute_headline_metrics(before_result.reactions, all_personas)
+        ah = after_result.headline_metrics or compute_headline_metrics(after_result.reactions, retest_personas)
+        headline_delta = HeadlineDelta(
+            stop_rate_before=bh.stop_rate,
+            stop_rate_after=ah.stop_rate,
+            stop_rate_change=round(ah.stop_rate - bh.stop_rate, 2),
+            continue_rate_before=bh.continue_rate,
+            continue_rate_after=ah.continue_rate,
+            continue_rate_change=round(ah.continue_rate - bh.continue_rate, 2),
+            trust_before=bh.trust_distribution,
+            trust_after=ah.trust_distribution,
+        )
 
-    save_run(run_id, personas, revised_input, after_result)
-    return RetestResult(run_id=run_id, result=after_result, delta=delta)
+        _USAGE_STAGE.set("retest_match")
+        cluster_changes = match_clusters(before_result.confusion_clusters, after_result.confusion_clusters)
+        claims_diff = _diff_claims(before_brief, after_brief)
+        delta = RetestDelta(
+            score_deltas=score_deltas,
+            headline_delta=headline_delta,
+            cluster_changes=cluster_changes,
+            claims_diff=claims_diff,
+            included_persona_kinds=included_kinds,
+        )
+
+        save_run(run_id, all_personas, revised_input, after_result, brief=after_brief)
+        return RetestResult(run_id=run_id, result=after_result, delta=delta)
+    finally:
+        _finalize_run_usage(run_id, tracker)
+        _USAGE_TRACKER.reset(token)
 
 
 # ---------------------------------------------------------------------------
 # Mock mode
 # ---------------------------------------------------------------------------
 
+def _mock_brief(
+    campaign: CampaignInput,
+    format_constraints: FormatConstraints,
+    cta_present_code: bool,
+    cta_text_code: str | None,
+    implied_region: str,
+) -> CampaignBrief:
+    full_text = _extract_campaign_text(campaign)
+    ad_text = _extract_ad_text_only(campaign)
+    lp_text = (campaign.landing_page or "").strip()
+    full_norm = _normalize_ws(full_text)
+    is_finley = "finley" in full_norm
+
+    claims: list[BriefClaim] = []
+    if is_finley:
+        candidates = [
+            ("c1", "institutional-grade AI algorithms to auto-optimize your portfolio 24/7", "superlative", False),
+            ("c2", "Join 50,000+ smart investors building generational wealth today", "social_proof", False),
+            ("c3", "get a free $50 bonus!", "price", False),
+            ("c4", "Sign up in 60 seconds", "factual", True),
+        ]
+        for cid, txt, ctype, ver in candidates:
+            if _normalize_ws(txt) in full_norm:
+                claims.append(BriefClaim(id=cid, text=txt, type=ctype, verifiable_in_text=ver))
+    if not claims and ad_text.strip():
+        snippet = _trim_words(ad_text, 12)
+        claims.append(BriefClaim(id="c1", text=snippet, type="factual", verifiable_in_text=_has_numbers_or_currency(snippet)))
+
+    present: list[BriefVocabulary] = []
+    if cta_present_code:
+        present.append("cta")
+    if "$" in full_text or "free" in full_norm or "fee" in full_norm:
+        present.append("price")
+    if "terms" in full_norm:
+        present.append("terms")
+    if "risk" in full_norm:
+        present.append("disclaimer")
+    if is_finley or "brand" in full_norm:
+        present.append("brand")
+
+    expected: list[BriefVocabulary] = ["price", "terms", "proof", "cta", "guarantee"]
+    missing: list[BriefVocabulary] = [el for el in expected if el not in present]
+
+    conflicts: list[AdVsLandingConflict] = []
+    if lp_text and "bonus" in _normalize_ws(ad_text) and "terms apply to promotional bonus" in _normalize_ws(lp_text):
+        conflicts.append(
+            AdVsLandingConflict(
+                ad_quote="get a free $50 bonus!",
+                landing_quote="Terms apply to promotional bonus.",
+                issue="Ad promises a free $50 bonus while landing page adds unspecified terms.",
+            )
+        )
+
+    offer = (
+        "Automated portfolio optimization app with a $50 signup bonus"
+        if is_finley
+        else _trim_words(ad_text or campaign.campaign_objective, 20)
+    )
+    return CampaignBrief(
+        offer=offer,
+        objective_restated=campaign.campaign_objective,
+        tone="Confident, promotional, urgent" if is_finley else "Direct, promotional",
+        cta=BriefCTA(text=cta_text_code or ("Download now" if is_finley else None), present=cta_present_code or is_finley),
+        claims=claims,
+        present_elements=present,
+        missing_elements=missing,
+        ad_vs_landing_conflicts=conflicts,
+        format_constraints=format_constraints,
+        implied_region=implied_region,
+    )
+
 def _mock_generate_personas(
     audience_text: str,
     campaign: CampaignInput,
     assigned_bands: list[str] | None = None,
     primary_region: str = "US",
+    light_mode: bool = False,
 ) -> list[Persona]:
     bands = assigned_bands or ["24-27", "24-27", "28-31", "28-31", "32-35", "32-35"]
     audience_personas = [
@@ -1515,6 +2463,8 @@ def _mock_generate_personas(
         skepticism_trigger="Insider jargon or unclear who this is even for",
         language_region=f"English ({primary_region})",
     )
+    if light_mode:
+        return [audience_personas[0], audience_personas[-1], FIXED_CONTRAST_PERSONAS[0], off_target]
     contrast = list(FIXED_CONTRAST_PERSONAS) + [build_language_lens_persona(audience_text)]
     return audience_personas + contrast + [off_target]
 
@@ -1611,21 +2561,28 @@ def _mock_reactions(campaign: CampaignInput, personas: list[Persona]) -> list[Pe
     return out
 
 
-def _mock_clusters(reactions: list[PersonaReaction]) -> tuple[list[ConfusionCluster], list[DisagreementPoint]]:
+def _mock_clusters(
+    reactions: list[PersonaReaction],
+    brief: CampaignBrief | None = None,
+) -> tuple[list[ConfusionCluster], list[DisagreementPoint]]:
     raised_price = [r.persona_id for r in reactions if "pricing" in " ".join(r.flags).lower()] or [reactions[0].persona_id]
     raised_proof = [r.persona_id for r in reactions if "proof" in " ".join(r.flags).lower() or "claim" in " ".join(r.flags).lower()] or [reactions[-1].persona_id]
+    price_claim_ids = [c.id for c in (brief.claims if brief else []) if c.type == "price"][:2]
+    proof_claim_ids = [c.id for c in (brief.claims if brief else []) if c.type in ("superlative", "social_proof", "factual")][:2]
     clusters = [
         ConfusionCluster(
             label="Hidden or unclear pricing",
             description="Price-sensitive and analytical readers cannot tell what this costs upfront.",
             raised_by=raised_price,
             severity="high",
+            claim_ids=price_claim_ids,
         ),
         ConfusionCluster(
             label="Unbacked claims",
             description="Key benefits lack concrete numbers, proof, or differentiation from alternatives.",
             raised_by=raised_proof,
             severity="medium",
+            claim_ids=proof_claim_ids,
         ),
     ]
     disagreements = []
@@ -1673,31 +2630,129 @@ def _mock_scores(
     ]
 
 
-def _mock_fixes(clusters: list[ConfusionCluster]) -> list[FixSuggestion]:
-    fixes = []
-    for c in clusters:
-        if c.severity in ("medium", "high"):
-            if "pric" in c.label.lower():
-                fixes.append(
-                    FixSuggestion(
-                        target="Body / Pricing line",
-                        issue=c.label,
-                        suggestion="Add transparent pricing (e.g., '[price/mo], cancel anytime — [trial days]-day free trial, no card required').",
-                        rationale="Removes fee suspicion for price-sensitive and first-time readers.",
-                        needs_real_data=["[price/mo]", "[trial days]"],
-                    )
-                )
-            else:
-                fixes.append(
-                    FixSuggestion(
-                        target="Headline",
-                        issue=c.label,
-                        suggestion="Replace broad adjectives with one concrete metric (e.g., 'Cut onboarding time by [percentage] in [timeframe]').",
-                        rationale="Gives skeptical readers a verifiable reason to consider switching.",
-                        needs_real_data=["[percentage]", "[timeframe]"],
-                    )
-                )
-    return fixes
+def _mock_rewrite(
+    campaign: CampaignInput,
+    issues: list[DiagnosedIssue],
+    brief: CampaignBrief | None,
+    strengths: list[StrengthPoint],
+    mode: Literal["text_rewrite", "direction_notes"],
+    original_words: int,
+) -> RewriteResult:
+    ad_text = _extract_ad_text_only(campaign).strip()
+    lp_text = (campaign.landing_page or "").strip()
+    is_finley = "finley" in ad_text.lower()
+    preserved = [s.element for s in strengths]
+
+    iss1 = issues[0].issue_id if len(issues) > 0 else "iss_1"
+    iss2 = issues[1].issue_id if len(issues) > 1 else iss1
+    iss3 = issues[2].issue_id if len(issues) > 2 else iss1
+
+    if mode == "direction_notes":
+        changelog = [
+            ChangelogEntry(
+                issue_id=iss1,
+                location="Visual hierarchy",
+                change_type="add",
+                before="Current visual layout",
+                after="Surface transparent pricing ([price/mo]) near the primary headline.",
+                why="Readers need upfront cost clarity before engaging.",
+                expected_effect="Reduces fee skepticism and raises continue rate.",
+                effort="medium",
+            ),
+            ChangelogEntry(
+                issue_id=iss2,
+                location="CTA / Proof overlay",
+                change_type="replace",
+                before="Broad benefit callout",
+                after="Add one concrete proof metric ([verified metric]) next to the CTA.",
+                why="Gives skeptical scrollers a specific reason to trust.",
+                expected_effect="Improves Claim Evidence and trust.",
+                effort="low",
+            ),
+        ]
+        return RewriteResult(
+            mode="direction_notes",
+            revised_ad_copy=None,
+            revised_landing_copy=None,
+            changelog=changelog,
+            preserved=preserved,
+            needs_real_data=["[price/mo]", "[verified metric]"],
+            budget=RewriteBudget(original_words=original_words, revised_words=0),
+        )
+
+    if is_finley and "institutional-grade AI algorithms" in ad_text:
+        revised_ad = (
+            "Stop letting inflation eat your paycheck. Finley helps you grow your savings with "
+            "[rebalancing method] — [annual fee]% annual fee, [minimum deposit] minimum. "
+            "Join [verified user count] investors. Download now and get a $50 bonus ([bonus terms])."
+        )
+        revised_lp = (
+            "Welcome to Finley — Wealth on Autopilot.\n\n"
+            "Sign up in 60 seconds. [annual fee]% annual fee, [minimum deposit] minimum, withdraw anytime. "
+            "No finance degree required. Bonus terms: [bonus terms]. Investing involves risk."
+            if lp_text
+            else None
+        )
+        changelog = [
+            ChangelogEntry(
+                issue_id=iss2,
+                location="Body claim",
+                change_type="replace",
+                before="institutional-grade AI algorithms to auto-optimize your portfolio 24/7 with zero effort",
+                after="helps you grow your savings with [rebalancing method]",
+                why="Replaces unverified AI hype with concrete mechanics placeholder.",
+                expected_effect="Reduces claim skepticism among analytical readers.",
+                effort="low",
+            ),
+            ChangelogEntry(
+                issue_id=iss1,
+                location="Pricing",
+                change_type="add",
+                before="Join 50,000+ smart investors building generational wealth today.",
+                after="[annual fee]% annual fee, [minimum deposit] minimum. Join [verified user count] investors.",
+                why="Surfaces upfront fee and minimum deposit before click.",
+                expected_effect="Eliminates hidden-fee suspicion.",
+                effort="medium",
+            ),
+            ChangelogEntry(
+                issue_id=iss3,
+                location="Bonus CTA",
+                change_type="replace",
+                before="get a free $50 bonus!",
+                after="get a $50 bonus ([bonus terms]).",
+                why="Resolves ad-vs-landing-page conflict on bonus conditions.",
+                expected_effect="Improves trust and landing page alignment.",
+                effort="low",
+            ),
+        ]
+        needs = ["[rebalancing method]", "[annual fee]", "[minimum deposit]", "[verified user count]", "[bonus terms]"]
+    else:
+        first_sentence = ad_text.split(".")[0].strip() if ad_text else "Your offer"
+        revised_ad = f"{ad_text} ([price/mo], [key proof metric]).".strip()
+        revised_lp = f"{lp_text}\n\nPricing: [price/mo]. Terms: [key terms]." if lp_text else None
+        changelog = [
+            ChangelogEntry(
+                issue_id=iss1,
+                location="Ad body",
+                change_type="add",
+                before=first_sentence,
+                after=f"{first_sentence} ([price/mo], [key proof metric])",
+                why="Adds upfront pricing and proof while keeping the opening hook.",
+                expected_effect="Reduces price and proof friction.",
+                effort="low",
+            )
+        ]
+        needs = ["[price/mo]", "[key proof metric]"] + (["[key terms]"] if lp_text else [])
+
+    return RewriteResult(
+        mode="text_rewrite",
+        revised_ad_copy=revised_ad,
+        revised_landing_copy=revised_lp,
+        changelog=changelog,
+        preserved=preserved,
+        needs_real_data=needs,
+        budget=RewriteBudget(original_words=original_words, revised_words=len(revised_ad.split())),
+    )
 
 
 def _mock_match_clusters(

@@ -59,7 +59,79 @@ export interface CampaignInput {
   persona_ids?: string[] | null;
 }
 
+export type BriefVocabulary =
+  | "price"
+  | "terms"
+  | "disclaimer"
+  | "proof"
+  | "cta"
+  | "contact"
+  | "brand"
+  | "guarantee"
+  | "deadline";
+
+export type ClaimType =
+  | "factual"
+  | "superlative"
+  | "social_proof"
+  | "price"
+  | "guarantee"
+  | "urgency"
+  | "feature";
+
+export interface BriefCTA {
+  text: string | null;
+  present: boolean;
+}
+
+export interface BriefClaim {
+  id: string;
+  text: string;
+  type: ClaimType;
+  verifiable_in_text: boolean;
+}
+
+export interface AdVsLandingConflict {
+  ad_quote: string;
+  landing_quote: string;
+  issue: string;
+}
+
+export interface FormatConstraints {
+  format: AdFormat;
+  platform: Platform;
+  word_count: number;
+  char_count: number;
+  limits: Record<string, number>;
+}
+
+export interface CampaignBrief {
+  offer: string;
+  objective_restated: string;
+  tone: string;
+  cta: BriefCTA;
+  claims: BriefClaim[];
+  present_elements: BriefVocabulary[];
+  missing_elements: BriefVocabulary[];
+  ad_vs_landing_conflicts: AdVsLandingConflict[];
+  format_constraints: FormatConstraints;
+  implied_region?: string | null;
+}
+
+export interface TokenUsageBucket {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
+export interface TokenUsageSummary {
+  stages: Record<string, TokenUsageBucket>;
+  total: TokenUsageBucket;
+}
+
 export type StreamEvent =
+  | { type: "start"; data: { run_id: string; light_mode?: boolean; warning?: string } }
+  | { type: "brief"; data: CampaignBrief }
   | { type: "persona"; data: Persona }
   | { type: "reaction"; data: PersonaReaction }
   | { type: "clusters"; data: { confusion_clusters: ConfusionCluster[]; disagreements: DisagreementPoint[] } }
@@ -74,9 +146,16 @@ export type StreamEvent =
       };
     }
   | { type: "scores"; data: { scores: DimensionScore[] } }
-  | { type: "fixes"; data: { fixes: FixSuggestion[] } }
-  | { type: "done"; data: { summary: string; run_id?: string } }
-  | { type: "stage_error"; stage: string; message: string }
+  | { type: "issues"; data: { issues: DiagnosedIssue[] } }
+  | { type: "fixes"; data: { fixes: FixSuggestion[]; rewrite?: RewriteResult | null } }
+  | { type: "done"; data: { summary: string; run_id?: string; usage?: TokenUsageSummary } }
+  | {
+      type: "stage_error";
+      stage: string;
+      message: string;
+      kind?: "rate_limit";
+      retry_after_seconds?: number | null;
+    }
   | { type: "error"; message: string };
 
 export interface ReactionFlag {
@@ -111,6 +190,7 @@ export interface ConfusionCluster {
   description: string;
   raised_by: string[];
   severity: "low" | "medium" | "high";
+  claim_ids?: string[];
 }
 
 export interface DisagreementPoint {
@@ -150,6 +230,45 @@ export interface FixSuggestion {
   needs_real_data?: string[];
 }
 
+export interface DiagnosedIssue {
+  issue_id: string;
+  label: string;
+  severity: "low" | "medium" | "high";
+  audience_count: number;
+  claim_ids: string[];
+  source: "cluster" | "missing_element" | "conflict";
+  score: number;
+}
+
+export interface ChangelogEntry {
+  issue_id: string;
+  location: string;
+  change_type: "replace" | "add" | "remove" | "reorder";
+  before: string;
+  after: string;
+  why: string;
+  expected_effect: string;
+  effort: "low" | "medium" | "high";
+  unverified?: boolean;
+}
+
+export interface RewriteBudget {
+  original_words: number;
+  revised_words: number;
+}
+
+export interface RewriteResult {
+  mode: "text_rewrite" | "direction_notes";
+  revised_ad_copy?: string | null;
+  revised_landing_copy?: string | null;
+  changelog: ChangelogEntry[];
+  preserved: string[];
+  needs_real_data: string[];
+  budget: RewriteBudget;
+  over_budget: boolean;
+  warnings: string[];
+}
+
 export interface AgeGroupBreakdown {
   age_band: string;
   persona_count: number;
@@ -161,6 +280,7 @@ export interface AgeGroupBreakdown {
 
 export interface CrashTestResult {
   run_id?: string | null;
+  brief?: CampaignBrief | null;
   personas: Persona[];
   reactions: PersonaReaction[];
   confusion_clusters: ConfusionCluster[];
@@ -168,11 +288,14 @@ export interface CrashTestResult {
   strengths: StrengthPoint[];
   headline_metrics?: HeadlineMetrics | null;
   scores: DimensionScore[];
+  issues?: DiagnosedIssue[];
+  rewrite?: RewriteResult | null;
   fixes: FixSuggestion[];
   summary: string;
   age_group_breakdown?: AgeGroupBreakdown[];
   audience_assumption?: string | null;
   assumptions?: string[];
+  light_mode?: boolean;
 }
 
 export interface ScoreDelta {
@@ -201,10 +324,17 @@ export interface ClusterChange {
   reason: string;
 }
 
+export interface ClaimsDiff {
+  added: string[];
+  removed: string[];
+}
+
 export interface RetestDelta {
   score_deltas: ScoreDelta[];
   headline_delta: HeadlineDelta;
   cluster_changes: ClusterChange[];
+  claims_diff?: ClaimsDiff | null;
+  included_persona_kinds?: PersonaKind[];
 }
 
 export interface RetestResult {

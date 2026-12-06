@@ -184,11 +184,74 @@ class PersonaReaction(BaseModel):
     search_competitor_note: str | None = Field(default=None, description="For search ads only: comparison to competitors")
 
 
+BriefVocabulary = Literal[
+    "price",
+    "terms",
+    "disclaimer",
+    "proof",
+    "cta",
+    "contact",
+    "brand",
+    "guarantee",
+    "deadline",
+]
+
+ClaimType = Literal[
+    "factual",
+    "superlative",
+    "social_proof",
+    "price",
+    "guarantee",
+    "urgency",
+    "feature",
+]
+
+
+class BriefCTA(BaseModel):
+    text: str | None = None
+    present: bool = False
+
+
+class BriefClaim(BaseModel):
+    id: str
+    text: str
+    type: ClaimType
+    verifiable_in_text: bool = False
+
+
+class AdVsLandingConflict(BaseModel):
+    ad_quote: str
+    landing_quote: str
+    issue: str
+
+
+class FormatConstraints(BaseModel):
+    format: AdFormat
+    platform: Platform
+    word_count: int
+    char_count: int
+    limits: dict[str, int] = Field(default_factory=dict)
+
+
+class CampaignBrief(BaseModel):
+    offer: str
+    objective_restated: str
+    tone: str
+    cta: BriefCTA
+    claims: list[BriefClaim] = Field(default_factory=list)
+    present_elements: list[BriefVocabulary] = Field(default_factory=list)
+    missing_elements: list[BriefVocabulary] = Field(default_factory=list)
+    ad_vs_landing_conflicts: list[AdVsLandingConflict] = Field(default_factory=list)
+    format_constraints: FormatConstraints
+    implied_region: str | None = Field(default=None, description="Primary region inferred for the campaign")
+
+
 class ConfusionCluster(BaseModel):
     label: str = Field(..., description="Short name for the issue, e.g. 'Hidden pricing'")
     description: str = Field(..., description="What's actually confusing or misleading")
     raised_by: list[str] = Field(..., description="persona_ids who raised this")
     severity: str = Field(..., description="low | medium | high")
+    claim_ids: list[str] = Field(default_factory=list, description="Optional brief claim ids referenced by this cluster")
 
 
 class DisagreementPoint(BaseModel):
@@ -235,6 +298,45 @@ class FixSuggestion(BaseModel):
     )
 
 
+class DiagnosedIssue(BaseModel):
+    issue_id: str
+    label: str
+    severity: Literal["low", "medium", "high"]
+    audience_count: int = 0
+    claim_ids: list[str] = Field(default_factory=list)
+    source: Literal["cluster", "missing_element", "conflict"]
+    score: int = 0
+
+
+class ChangelogEntry(BaseModel):
+    issue_id: str
+    location: str
+    change_type: Literal["replace", "add", "remove", "reorder"]
+    before: str
+    after: str
+    why: str
+    expected_effect: str
+    effort: Literal["low", "medium", "high"]
+    unverified: bool = False
+
+
+class RewriteBudget(BaseModel):
+    original_words: int
+    revised_words: int
+
+
+class RewriteResult(BaseModel):
+    mode: Literal["text_rewrite", "direction_notes"]
+    revised_ad_copy: str | None = None
+    revised_landing_copy: str | None = None
+    changelog: list[ChangelogEntry] = Field(default_factory=list)
+    preserved: list[str] = Field(default_factory=list)
+    needs_real_data: list[str] = Field(default_factory=list)
+    budget: RewriteBudget
+    over_budget: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
 class AgeGroupBreakdown(BaseModel):
     age_band: str
     persona_count: int
@@ -246,6 +348,7 @@ class AgeGroupBreakdown(BaseModel):
 
 class CrashTestResult(BaseModel):
     run_id: str | None = Field(default=None, description="Unique ID for this crash test run")
+    brief: CampaignBrief | None = Field(default=None, description="Structured campaign brief extracted before persona generation")
     personas: list[Persona] = Field(default_factory=list)
     reactions: list[PersonaReaction]
     confusion_clusters: list[ConfusionCluster]
@@ -253,11 +356,14 @@ class CrashTestResult(BaseModel):
     strengths: list[StrengthPoint] = Field(default_factory=list)
     headline_metrics: HeadlineMetrics | None = Field(default=None)
     scores: list[DimensionScore]
+    issues: list[DiagnosedIssue] = Field(default_factory=list)
+    rewrite: RewriteResult | None = Field(default=None)
     fixes: list[FixSuggestion]
     summary: str = Field(..., description="One-line closer, e.g. 'Three parts of the campaign may be misunderstood.'")
     age_group_breakdown: list[AgeGroupBreakdown] = Field(default_factory=list)
     audience_assumption: str | None = Field(default=None, description="Assumed age range if target audience omitted it")
     assumptions: list[str] = Field(default_factory=list, description="Inferred assumptions such as primary region or age range")
+    light_mode: bool = Field(default=False, description="True when DEV_LIGHT_MODE=1 reduced the persona roster")
 
 
 class ScoreDelta(BaseModel):
@@ -286,15 +392,23 @@ class ClusterChange(BaseModel):
     reason: str
 
 
+class ClaimsDiff(BaseModel):
+    added: list[str] = Field(default_factory=list)
+    removed: list[str] = Field(default_factory=list)
+
+
 class RetestDelta(BaseModel):
     score_deltas: list[ScoreDelta]
     headline_delta: HeadlineDelta
     cluster_changes: list[ClusterChange]
+    claims_diff: ClaimsDiff | None = Field(default=None)
+    included_persona_kinds: list[PersonaKind] = Field(default_factory=lambda: ["audience"])
 
 
 class RetestRequest(BaseModel):
     run_id: str
     revised_input: CampaignInput
+    include_stress_tests: bool = False
 
 
 class RetestResult(BaseModel):

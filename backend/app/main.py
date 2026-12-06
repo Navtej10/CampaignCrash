@@ -3,12 +3,13 @@ import os
 import uuid
 
 import groq
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.config import CORS_ORIGINS, MOCK_MODE
+from app.config import CORS_ORIGINS, DEV_LIGHT_MODE, MOCK_MODE
 from app.engine import (
+    RateLimitExceeded,
     get_run,
     retest_campaign,
     retry_analysis_stream,
@@ -28,9 +29,25 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_exception_handler(request: Request, exc: RateLimitExceeded):
+    headers = {}
+    if exc.retry_after_seconds is not None:
+        headers["Retry-After"] = str(exc.retry_after_seconds)
+    return JSONResponse(
+        status_code=429,
+        content={
+            "detail": exc.message,
+            "kind": exc.kind,
+            "retry_after_seconds": exc.retry_after_seconds,
+        },
+        headers=headers,
+    )
+
+
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "mock_mode": MOCK_MODE}
+    return {"status": "ok", "mock_mode": MOCK_MODE, "light_mode": DEV_LIGHT_MODE}
 
 
 @app.get("/api/personas")
@@ -48,8 +65,10 @@ def _sse_response(stream):
         try:
             async for event in stream:
                 yield f"data: {json.dumps(event)}\n\n"
-        except groq.RateLimitError:
-            yield f"data: {json.dumps({'type': 'error', 'message': 'Rate limit hit. Wait a minute and retry, or switch model.'})}\n\n"
+        except RateLimitExceeded as exc:
+            yield f"data: {json.dumps({'type': 'stage_error', 'stage': 'stream', 'kind': 'rate_limit', 'retry_after_seconds': exc.retry_after_seconds, 'message': exc.message})}\n\n"
+        except groq.RateLimitError as exc:
+            yield f"data: {json.dumps({'type': 'stage_error', 'stage': 'stream', 'kind': 'rate_limit', 'retry_after_seconds': None, 'message': str(exc)})}\n\n"
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n"
 
@@ -71,7 +90,11 @@ async def crash_test_retry_analysis(run_id: str):
 @app.post("/api/crash-test/retest", response_model=RetestResult)
 def crash_test_retest(payload: RetestRequest):
     try:
-        return retest_campaign(payload.run_id, payload.revised_input)
+        return retest_campaign(
+            payload.run_id,
+            payload.revised_input,
+            include_stress_tests=payload.include_stress_tests,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 

@@ -1,11 +1,21 @@
 import { useState } from "react";
+import type { RateLimitError } from "../api/client";
 
 interface Props {
   error: string | null;
+  rateLimitError?: RateLimitError | null;
   stageErrors: Record<string, string>;
   onDismiss: () => void;
   onRetry?: () => void;
   isRetrying?: boolean;
+}
+
+function formatRateLimitMessage(rateLimitError: RateLimitError): string {
+  if (rateLimitError.retryAfterSeconds !== null && rateLimitError.retryAfterSeconds > 0) {
+    const mins = Math.max(1, Math.ceil(rateLimitError.retryAfterSeconds / 60));
+    return `AI usage limit reached. Try again in about ${mins} ${mins === 1 ? "minute" : "minutes"}.`;
+  }
+  return "AI usage limit reached. Try again in a few minutes.";
 }
 
 function mapFriendlyError(rawMessages: string[], hasStageErrors: boolean): string {
@@ -47,6 +57,7 @@ function mapFriendlyError(rawMessages: string[], hasStageErrors: boolean): strin
 
 export default function ErrorBanner({
   error,
+  rateLimitError,
   stageErrors,
   onDismiss,
   onRetry,
@@ -55,16 +66,19 @@ export default function ErrorBanner({
   const [showDetails, setShowDetails] = useState(false);
 
   const stageEntries = Object.entries(stageErrors);
-  if (!error && stageEntries.length === 0) {
+  if (!error && !rateLimitError && stageEntries.length === 0) {
     return null;
   }
 
   const rawMessages = [
+    ...(rateLimitError ? [rateLimitError.message] : []),
     ...(error ? [error] : []),
     ...stageEntries.map(([stage, msg]) => `${stage}: ${msg}`),
   ];
 
-  const friendlyMessage = mapFriendlyError(rawMessages, stageEntries.length > 0);
+  const friendlyMessage = rateLimitError
+    ? formatRateLimitMessage(rateLimitError)
+    : mapFriendlyError(rawMessages, stageEntries.length > 0);
 
   return (
     <div className="results-error-banner" role="alert">

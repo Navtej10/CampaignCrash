@@ -12,10 +12,18 @@ function deltaClass(val: number): string {
 }
 
 export default function DeltaPanel({ delta }: { delta: RetestDelta }) {
-  const { headline_delta: h, score_deltas, cluster_changes } = delta;
+  const { headline_delta: h, score_deltas, cluster_changes, included_persona_kinds } = delta;
+  const includesStressTests = Boolean(
+    included_persona_kinds?.some((k) => k === "contrast" || k === "off_target")
+  );
 
   return (
     <div className="delta-panel">
+      <p className="delta-scope-note" style={{ margin: "0 0 12px", fontSize: "13px", opacity: 0.85 }}>
+        {includesStressTests
+          ? "Personas included: Audience + Stress tests (Contrast & Off-target)"
+          : "Personas included: Audience only (stress tests excluded)"}
+      </p>
       <div className="delta-headline-row">
         <div className="delta-stat">
           <span className="delta-stat__label">Stop Rate</span>
@@ -65,6 +73,23 @@ export default function DeltaPanel({ delta }: { delta: RetestDelta }) {
                 )}
                 <p className="delta-cluster__reason">{cc.reason}</p>
               </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {delta.claims_diff && (delta.claims_diff.added.length > 0 || delta.claims_diff.removed.length > 0) && (
+        <div className="delta-clusters">
+          {delta.claims_diff.added.map((c) => (
+            <div key={`added-${c}`} className="delta-cluster delta-cluster--resolved">
+              <span className="delta-cluster__badge delta-cluster__badge--resolved">claim added</span>
+              <span>"{c}"</span>
+            </div>
+          ))}
+          {delta.claims_diff.removed.map((c) => (
+            <div key={`removed-${c}`} className="delta-cluster delta-cluster--new">
+              <span className="delta-cluster__badge delta-cluster__badge--new">claim removed</span>
+              <span>"{c}"</span>
             </div>
           ))}
         </div>
