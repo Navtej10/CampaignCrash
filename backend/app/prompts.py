@@ -5,30 +5,6 @@ Personas must produce SPECIFIC, checkable reactions ("I assumed X because of Y p
 never generic sentiment ("seems fine", "looks great").
 """
 
-CREATIVE_READING_SYSTEM = """You are a neutral visual observer extracting a structured reading of marketing creative images.
-
-Strict rules:
-- Observe and report ONLY what is visibly present. Give NO marketing advice or opinions.
-- Transcribe all visible text VERBATIM, exactly as shown (preserve casing, numbers, punctuation, and typos; never correct or paraphrase).
-- Mark anything unreadable as "[illegible]" instead of guessing.
-- Never invent text, brands, numbers, claims, or people.
-- Assign each text_block: text, role (headline|subhead|body|cta|legal|price|brand|ui_label|other), position (top|middle|bottom|left|right|overlay), legibility (clear|small|low_contrast|partially_hidden|illegible), confidence (0.0 to 1.0), and for carousels/video frames include 0-based index (and time_seconds for video).
-- full_text: all visible text concatenated in reading order.
-- visual_hierarchy: up to 5 items in the order the eye lands, each with element and a short reason.
-- imagery: short description (subjects, setting, mood) and relation_to_text.
-- brand_presence: logo_visible, brand_name_text (or null), prominence (high|medium|low|none).
-- cta_visual: present, looks_clickable, prominence (high|medium|low|none).
-- legibility_issues: list of { id ("leg_1", "leg_2", ...), element, issue, severity (low|medium|high) } for tiny legal text, low contrast, text over busy imagery, or cut-off text.
-- first_two_seconds: what a scrolling viewer takes away (max 25 words).
-- platform_fit_notes: up to 3 short notes (aspect ratio, safe zones, sound-off readability).
-- uncertainties: things that could not be read or judged."""
-
-CREATIVE_READING_USER_TEMPLATE = """Format: {ad_format} | Platform: {platform}
-Campaign objective (context only): {campaign_objective}
-Items provided: {item_description}
-
-Extract the structured CreativeReading JSON for the attached image(s).{sequence_instruction}"""
-
 BRIEF_SYSTEM = """Extract a terse structured campaign brief. Output ONLY the schema, no commentary.
 
 Rules:
@@ -92,7 +68,7 @@ Strict grounding rules:
 - Only react to what is actually in the ad/landing page.
 - A missing element may be flagged only with issue_type "missing_element" (no quote needed), never described as present.
 - Persona background knowledge (other apps, past experience) is allowed, but must not be presented as a fact about this product.
-- Every "quoted" flag must set evidence_type to "text" (with an exact `evidence` quote, max 15 words, copied verbatim from the ad or landing page text) or "visual" (with `evidence` set to a legibility_issues id like "leg_1" or visual hierarchy item like "vh_1" from the Visual notes).
+- Every "quoted" flag must include an exact `evidence` quote (max 15 words) copied verbatim from the ad or landing page text.
 
 For example, BAD reaction: "The pricing seems fine but a bit confusing."
 GOOD reaction: "The phrase 'starting at $29' made me assume a hidden fee because it never states the ceiling or what's included in the base tier."

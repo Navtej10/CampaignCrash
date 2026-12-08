@@ -41,130 +41,19 @@ export interface Persona {
 export interface TextCopyContent { text: string; }
 export interface CtaBannerContent { headline: string; subtext: string; button_text: string; }
 export interface SingleImageContent { image: string; image_media_type: string; ad_platform?: string; }
-export interface CarouselContent { images: string[]; image_media_type: string; image_media_types?: string[]; ad_platform?: string; }
-export interface VideoFrameInput { image: string; image_media_type: string; time_seconds: number; }
-export interface VideoContent { frames: VideoFrameInput[]; upload_id?: string; platform?: string; }
+export interface CarouselContent { images: string[]; image_media_type: string; ad_platform?: string; }
+export interface VideoContent { upload_id: string; platform?: string; }
 export interface SearchAdContent { headlines: string[]; descriptions: string[]; }
 export interface EmailContent { subject: string; preview_text: string; body: string; }
 export interface AudioContent { script: string; audio_platform: "podcast_preroll" | "radio" | "other"; }
 
-export interface ImageInputItem {
-  image: string;
-  image_media_type: string;
-}
-
-export type TextBlockRole =
-  | "headline"
-  | "subhead"
-  | "body"
-  | "cta"
-  | "legal"
-  | "price"
-  | "brand"
-  | "ui_label"
-  | "other";
-
-export type TextBlockPosition = "top" | "middle" | "bottom" | "left" | "right" | "overlay";
-
-export type TextBlockLegibility =
-  | "clear"
-  | "small"
-  | "low_contrast"
-  | "partially_hidden"
-  | "illegible";
-
-export type ProminenceLevel = "high" | "medium" | "low" | "none";
-
-export interface CreativeTextBlock {
-  text: string;
-  role: TextBlockRole;
-  position: TextBlockPosition;
-  legibility: TextBlockLegibility;
-  confidence: number;
-  index?: number | null;
-  time_seconds?: number | null;
-}
-
-export interface VisualHierarchyItem {
-  element: string;
-  reason: string;
-}
-
-export interface ImagerySummary {
-  description: string;
-  relation_to_text: string;
-}
-
-export interface BrandPresence {
-  logo_visible: boolean;
-  brand_name_text?: string | null;
-  prominence: ProminenceLevel;
-}
-
-export interface CTAVisual {
-  present: boolean;
-  looks_clickable: boolean;
-  prominence: ProminenceLevel;
-}
-
-export interface LegibilityIssue {
-  id: string;
-  element: string;
-  issue: string;
-  severity: "low" | "medium" | "high";
-}
-
-export interface CreativeReadingItem {
-  index: number;
-  time_seconds?: number | null;
-  summary: string;
-  text_blocks: CreativeTextBlock[];
-}
-
-export interface TimelineSummary {
-  hook: string;
-  text_changes: string;
-  cta_first_seen_at?: string | null;
-}
-
-export interface CreativeReading {
-  text_blocks: CreativeTextBlock[];
-  full_text: string;
-  visual_hierarchy: VisualHierarchyItem[];
-  imagery: ImagerySummary;
-  brand_presence: BrandPresence;
-  cta_visual: CTAVisual;
-  legibility_issues: LegibilityIssue[];
-  first_two_seconds: string;
-  platform_fit_notes: string[];
-  uncertainties: string[];
-  items: CreativeReadingItem[];
-  timeline_summary?: TimelineSummary | null;
-  needs_review: boolean;
-  review_reasons: string[];
-  user_edited_full_text?: string | null;
-}
-
-export type AdvertisementContent =
-  | TextCopyContent
-  | CtaBannerContent
-  | SingleImageContent
-  | CarouselContent
-  | VideoContent
-  | SearchAdContent
-  | EmailContent
-  | AudioContent
-  | Record<string, unknown>;
-
 export interface CampaignInput {
   ad_format: AdFormat;
   platform: Platform;
-  advertisement_content: AdvertisementContent;
+  advertisement_content: any;
   landing_page?: string;
   landing_page_image?: string;
   landing_page_image_media_type?: string;
-  landing_page_images?: ImageInputItem[];
-  creative_reading?: CreativeReading | null;
   target_audience: string;
   campaign_objective: string;
   persona_ids?: string[] | null;
@@ -242,7 +131,6 @@ export interface TokenUsageSummary {
 
 export type StreamEvent =
   | { type: "start"; data: { run_id: string; light_mode?: boolean; warning?: string } }
-  | { type: "creative_reading"; data: CreativeReading }
   | { type: "brief"; data: CampaignBrief }
   | { type: "persona"; data: Persona }
   | { type: "reaction"; data: PersonaReaction }
@@ -273,7 +161,6 @@ export type StreamEvent =
 export interface ReactionFlag {
   issue: string;
   issue_type?: "quoted" | "missing_element";
-  evidence_type?: "text" | "visual";
   evidence: string;
   unverified?: boolean;
 }
@@ -349,7 +236,7 @@ export interface DiagnosedIssue {
   severity: "low" | "medium" | "high";
   audience_count: number;
   claim_ids: string[];
-  source: "cluster" | "missing_element" | "conflict" | "legibility";
+  source: "cluster" | "missing_element" | "conflict";
   score: number;
 }
 
@@ -393,7 +280,6 @@ export interface AgeGroupBreakdown {
 
 export interface CrashTestResult {
   run_id?: string | null;
-  creative_reading?: CreativeReading | null;
   brief?: CampaignBrief | null;
   personas: Persona[];
   reactions: PersonaReaction[];

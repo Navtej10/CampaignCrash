@@ -1,7 +1,6 @@
 import type { CrashTestResult } from "../types";
 import CampaignBriefCard from "./CampaignBriefCard";
 import ConfusionClusters from "./ConfusionClusters";
-import CreativeReadingCard from "./CreativeReadingCard";
 import DisagreementPanel from "./DisagreementPanel";
 import StrengthsPanel from "./StrengthsPanel";
 
@@ -16,8 +15,7 @@ export default function IssuesTab({ result, isRunning, focusedClusterLabel }: Pr
     result.confusion_clusters.length > 0 ||
     result.strengths.length > 0 ||
     result.disagreements.length > 0 ||
-    Boolean(result.brief) ||
-    Boolean(result.creative_reading);
+    Boolean(result.brief);
 
   if (!hasContent) {
     return (
@@ -80,12 +78,6 @@ export default function IssuesTab({ result, isRunning, focusedClusterLabel }: Pr
       {result.brief && (
         <section className="report__section">
           <CampaignBriefCard brief={result.brief} />
-        </section>
-      )}
-
-      {result.creative_reading && (
-        <section className="report__section">
-          <CreativeReadingCard reading={result.creative_reading} />
         </section>
       )}
     </div>

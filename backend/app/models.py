@@ -1,30 +1,5 @@
-import base64
 from typing import Optional, Literal
 from pydantic import BaseModel, Field, model_validator
-
-from app.config import MAX_CAROUSEL_IMAGES, MAX_IMAGE_BYTES, MAX_LANDING_PAGE_IMAGES, MAX_VIDEO_FRAMES
-
-ALLOWED_IMAGE_MIME_TYPES = frozenset(
-    {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"}
-)
-
-
-def _validate_base64_image(b64_data: str, mime_type: str, label: str = "image") -> None:
-    if mime_type.lower() not in ALLOWED_IMAGE_MIME_TYPES:
-        raise ValueError(f"Unsupported {label} media type: {mime_type}. Allowed: jpeg, png, webp, gif.")
-    raw = b64_data.strip()
-    if not raw:
-        raise ValueError(f"Empty {label} data.")
-    # Quick approximate size check before decoding
-    approx_bytes = (len(raw) * 3) // 4
-    if approx_bytes > MAX_IMAGE_BYTES + 1024:
-        raise ValueError(f"{label} exceeds maximum size of {MAX_IMAGE_BYTES // (1024 * 1024)} MB.")
-    try:
-        decoded = base64.b64decode(raw, validate=True)
-    except Exception as exc:
-        raise ValueError(f"Invalid base64 data for {label}: {exc}") from exc
-    if len(decoded) > MAX_IMAGE_BYTES:
-        raise ValueError(f"{label} exceeds maximum size of {MAX_IMAGE_BYTES // (1024 * 1024)} MB.")
 
 PersonaKind = Literal["audience", "contrast", "off_target"]
 
@@ -84,66 +59,22 @@ class SingleImageContent(BaseModel):
     image_media_type: str
     ad_platform: str = Field(default="other")
 
-    @model_validator(mode="after")
-    def check_image(self) -> "SingleImageContent":
-        _validate_base64_image(self.image, self.image_media_type, "single_image")
-        return self
-
 
 class CarouselContent(BaseModel):
     images: list[str]
-    image_media_type: str = Field(default="image/jpeg")
-    image_media_types: list[str] | None = Field(default=None)
+    image_media_type: str
     ad_platform: str = Field(default="other")
 
     @model_validator(mode="after")
     def check_images_length(self) -> "CarouselContent":
-        if not (2 <= len(self.images) <= MAX_CAROUSEL_IMAGES):
-            raise ValueError(f"Carousel must have between 2 and {MAX_CAROUSEL_IMAGES} images.")
-        for idx, img in enumerate(self.images):
-            mime = (
-                self.image_media_types[idx]
-                if self.image_media_types and idx < len(self.image_media_types)
-                else self.image_media_type
-            )
-            _validate_base64_image(img, mime, f"carousel image {idx + 1}")
-        return self
-
-
-class VideoFrameInput(BaseModel):
-    image: str
-    image_media_type: str = Field(default="image/jpeg")
-    time_seconds: float = Field(default=0.0, ge=0.0)
-
-    @model_validator(mode="after")
-    def check_frame_image(self) -> "VideoFrameInput":
-        _validate_base64_image(self.image, self.image_media_type, "video frame")
+        if not (2 <= len(self.images) <= 10):
+            raise ValueError("Carousel must have between 2 and 10 images.")
         return self
 
 
 class VideoContent(BaseModel):
-    frames: list[VideoFrameInput] = Field(default_factory=list)
-    upload_id: str | None = Field(default=None)
+    upload_id: str
     platform: str = Field(default="other")
-
-    @model_validator(mode="after")
-    def check_video_frames(self) -> "VideoContent":
-        if self.frames:
-            if len(self.frames) > MAX_VIDEO_FRAMES:
-                raise ValueError(f"Video supports at most {MAX_VIDEO_FRAMES} sampled frames.")
-        elif not self.upload_id:
-            raise ValueError("Video requires at least 1 sampled frame.")
-        return self
-
-
-class ImageInputItem(BaseModel):
-    image: str
-    image_media_type: str = Field(default="image/jpeg")
-
-    @model_validator(mode="after")
-    def check_item(self) -> "ImageInputItem":
-        _validate_base64_image(self.image, self.image_media_type, "landing_page_image")
-        return self
 
 
 class SearchAdContent(BaseModel):
@@ -176,92 +107,6 @@ class AudioContent(BaseModel):
     audio_platform: Literal["podcast_preroll", "radio", "other"] = Field(default="other")
 
 
-TextBlockRole = Literal[
-    "headline",
-    "subhead",
-    "body",
-    "cta",
-    "legal",
-    "price",
-    "brand",
-    "ui_label",
-    "other",
-]
-TextBlockPosition = Literal["top", "middle", "bottom", "left", "right", "overlay"]
-TextBlockLegibility = Literal["clear", "small", "low_contrast", "partially_hidden", "illegible"]
-ProminenceLevel = Literal["high", "medium", "low", "none"]
-
-
-class CreativeTextBlock(BaseModel):
-    text: str
-    role: TextBlockRole = "other"
-    position: TextBlockPosition = "middle"
-    legibility: TextBlockLegibility = "clear"
-    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
-    index: int | None = Field(default=None, description="0-based slide/frame index for carousels and video")
-    time_seconds: float | None = Field(default=None, description="Timestamp in seconds for video frames")
-
-
-class VisualHierarchyItem(BaseModel):
-    element: str
-    reason: str
-
-
-class ImagerySummary(BaseModel):
-    description: str
-    relation_to_text: str
-
-
-class BrandPresence(BaseModel):
-    logo_visible: bool = False
-    brand_name_text: str | None = None
-    prominence: ProminenceLevel = "none"
-
-
-class CTAVisual(BaseModel):
-    present: bool = False
-    looks_clickable: bool = False
-    prominence: ProminenceLevel = "none"
-
-
-class LegibilityIssue(BaseModel):
-    id: str
-    element: str
-    issue: str
-    severity: Literal["low", "medium", "high"] = "medium"
-
-
-class CreativeReadingItem(BaseModel):
-    index: int
-    time_seconds: float | None = None
-    summary: str = ""
-    text_blocks: list[CreativeTextBlock] = Field(default_factory=list)
-
-
-class TimelineSummary(BaseModel):
-    hook: str
-    text_changes: str
-    cta_first_seen_at: str | None = None
-
-
-class CreativeReading(BaseModel):
-    text_blocks: list[CreativeTextBlock] = Field(default_factory=list)
-    full_text: str = ""
-    visual_hierarchy: list[VisualHierarchyItem] = Field(default_factory=list)
-    imagery: ImagerySummary = Field(default_factory=lambda: ImagerySummary(description="", relation_to_text=""))
-    brand_presence: BrandPresence = Field(default_factory=BrandPresence)
-    cta_visual: CTAVisual = Field(default_factory=CTAVisual)
-    legibility_issues: list[LegibilityIssue] = Field(default_factory=list)
-    first_two_seconds: str = ""
-    platform_fit_notes: list[str] = Field(default_factory=list)
-    uncertainties: list[str] = Field(default_factory=list)
-    items: list[CreativeReadingItem] = Field(default_factory=list)
-    timeline_summary: TimelineSummary | None = None
-    needs_review: bool = False
-    review_reasons: list[str] = Field(default_factory=list)
-    user_edited_full_text: str | None = None
-
-
 class CampaignInput(BaseModel):
     ad_format: AdFormat = Field(..., description="The format of the advertisement")
     platform: Platform = Field(default="other", description="Where the advertisement is seen")
@@ -269,8 +114,6 @@ class CampaignInput(BaseModel):
     landing_page: Optional[str] = Field(default=None, description="Landing page copy the ad sends people to")
     landing_page_image: Optional[str] = Field(default=None, description="Base64-encoded image of the landing page")
     landing_page_image_media_type: Optional[str] = Field(default=None, description="Media type of the image, e.g. 'image/png'")
-    landing_page_images: Optional[list[ImageInputItem]] = Field(default=None, description="Up to 3 landing page screenshots")
-    creative_reading: Optional[CreativeReading] = Field(default=None, description="Optional user-reviewed creative reading")
     target_audience: str = Field(default="", description="Who the company thinks this is for")
     campaign_objective: str = Field(..., description="What the company wants the campaign to do")
     persona_ids: list[str] | None = Field(
@@ -281,16 +124,11 @@ class CampaignInput(BaseModel):
     @model_validator(mode="after")
     def check_landing_page_source(self) -> "CampaignInput":
         has_text = bool(self.landing_page and self.landing_page.strip())
-        has_single_image = bool(self.landing_page_image)
-        has_multi_images = bool(self.landing_page_images and len(self.landing_page_images) > 0)
-        if has_text and (has_single_image or has_multi_images):
-            raise ValueError("At most one of landing_page or landing_page_image(s) can be provided.")
-        if has_single_image:
-            if not self.landing_page_image_media_type:
-                raise ValueError("landing_page_image_media_type is required when landing_page_image is provided.")
-            _validate_base64_image(self.landing_page_image or "", self.landing_page_image_media_type, "landing_page_image")
-        if self.landing_page_images and len(self.landing_page_images) > MAX_LANDING_PAGE_IMAGES:
-            raise ValueError(f"At most {MAX_LANDING_PAGE_IMAGES} landing page images are allowed.")
+        has_image = bool(self.landing_page_image)
+        if has_text and has_image:
+            raise ValueError("At most one of landing_page or landing_page_image can be provided.")
+        if has_image and not self.landing_page_image_media_type:
+            raise ValueError("landing_page_image_media_type is required when landing_page_image is provided.")
         return self
 
     @model_validator(mode="after")
@@ -320,11 +158,8 @@ class ReactionFlag(BaseModel):
     issue_type: Literal["quoted", "missing_element"] = Field(
         default="quoted", description="quoted | missing_element"
     )
-    evidence_type: Literal["text", "visual"] = Field(
-        default="text", description="text | visual"
-    )
-    evidence: str = Field(default="", description="Exact quote (max 15 words) or visual legibility/hierarchy reference id")
-    unverified: bool = Field(default=False, description="True if evidence could not be verified in campaign text or reading")
+    evidence: str = Field(default="", description="Exact quote (max 15 words) from the ad or landing page")
+    unverified: bool = Field(default=False, description="True if evidence could not be verified in campaign text")
 
 
 class PersonaReaction(BaseModel):
@@ -469,7 +304,7 @@ class DiagnosedIssue(BaseModel):
     severity: Literal["low", "medium", "high"]
     audience_count: int = 0
     claim_ids: list[str] = Field(default_factory=list)
-    source: Literal["cluster", "missing_element", "conflict", "legibility"]
+    source: Literal["cluster", "missing_element", "conflict"]
     score: int = 0
 
 
@@ -513,7 +348,6 @@ class AgeGroupBreakdown(BaseModel):
 
 class CrashTestResult(BaseModel):
     run_id: str | None = Field(default=None, description="Unique ID for this crash test run")
-    creative_reading: CreativeReading | None = Field(default=None, description="Structured multimodal reading for image/video inputs")
     brief: CampaignBrief | None = Field(default=None, description="Structured campaign brief extracted before persona generation")
     personas: list[Persona] = Field(default_factory=list)
     reactions: list[PersonaReaction]

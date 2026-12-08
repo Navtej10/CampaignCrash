@@ -1,4 +1,4 @@
-import type { CampaignInput, CrashTestResult, CreativeReading, RetestResult, StreamEvent } from "../types";
+import type { CampaignInput, CrashTestResult, RetestResult, StreamEvent } from "../types";
 
 const API_BASE: string = (
   (import.meta.env.VITE_API_URL as string | undefined) ?? ""
@@ -52,41 +52,10 @@ export interface HealthStatus {
   light_mode?: boolean;
 }
 
-export interface LLMHealthStatus {
-  provider: string;
-  model: string;
-  mock_mode: boolean;
-  remaining_requests_today: number;
-  daily_limit: number;
-  remaining_requests_this_minute: number;
-  breaker_state: string;
-  pacific_reset_time: string;
-}
-
 export async function getHealth(): Promise<HealthStatus> {
   const res = await fetch(`${API_BASE}/api/health`);
   if (!res.ok) {
     throw new Error(`Health check failed with status ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function getLLMHealth(): Promise<LLMHealthStatus> {
-  const res = await fetch(`${API_BASE}/api/health/llm`);
-  if (!res.ok) {
-    throw new Error(`LLM health check failed with status ${res.status}`);
-  }
-  return res.json();
-}
-
-export async function fetchCreativeReading(input: CampaignInput): Promise<CreativeReading | null> {
-  const res = await fetch(`${API_BASE}/api/creative-reading`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  if (!res.ok) {
-    await _throwIfNotOk(res, "Creative reading failed");
   }
   return res.json();
 }

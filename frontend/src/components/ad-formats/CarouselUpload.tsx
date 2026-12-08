@@ -1,120 +1,80 @@
-import { ChangeEvent, DragEvent, useState } from "react";
-import { MAX_CAROUSEL_IMAGES, processImageFile } from "../../utils/imageProcessing";
+import { ChangeEvent, useEffect } from "react";
 
 interface Props {
-  value: { images?: string[]; image_media_type?: string; image_media_types?: string[]; ad_platform?: string };
-  onChange: (value: Record<string, unknown>) => void;
+  value: { images?: string[]; image_media_type?: string; ad_platform?: string };
+  onChange: (value: any) => void;
 }
 
 export default function CarouselUpload({ value, onChange }: Props) {
-  const images = value.images || [];
-  const mediaTypes = value.image_media_types || [];
-  const [error, setError] = useState<string | null>(null);
-  const [dragging, setDragging] = useState(false);
+  const images = value.images || ["", ""];
 
-  async function handleFiles(fileList: FileList | null) {
-    if (!fileList || fileList.length === 0) return;
-    setError(null);
-    const remaining = MAX_CAROUSEL_IMAGES - images.length;
-    if (remaining <= 0) {
-      setError(`Carousel supports at most ${MAX_CAROUSEL_IMAGES} slides.`);
-      return;
+  useEffect(() => {
+    if (!value.images || value.images.length < 2) {
+      onChange({ ...value, images: ["", ""] });
     }
-    const picked = Array.from(fileList).slice(0, remaining);
-    try {
-      const processed = await Promise.all(picked.map((f) => processImageFile(f)));
-      const nextImages = [...images, ...processed.map((p) => p.image)];
-      const nextTypes = [
-        ...images.map((_, i) => mediaTypes[i] || value.image_media_type || "image/jpeg"),
-        ...processed.map((p) => p.image_media_type),
-      ];
-      onChange({
-        ...value,
-        images: nextImages,
-        image_media_type: nextTypes[0] || "image/jpeg",
-        image_media_types: nextTypes,
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to process carousel image(s).");
+  }, []);
+
+  function handleImageUpload(idx: number, e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const dataUrl = event.target?.result as string;
+      if (dataUrl) {
+        const [prefix, base64] = dataUrl.split(",");
+        const mediaType = prefix.split(":")[1].split(";")[0];
+
+        const newImages = [...images];
+        newImages[idx] = base64;
+        onChange({ ...value, images: newImages, image_media_type: mediaType });
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function addSlot() {
+    if (images.length < 10) onChange({ ...value, images: [...images, ""] });
+  }
+
+  function removeSlot(idx: number) {
+    if (images.length > 2) {
+      const newImages = images.filter((_, i) => i !== idx);
+      onChange({ ...value, images: newImages });
     }
-  }
-
-  function handleInputChange(e: ChangeEvent<HTMLInputElement>) {
-    void handleFiles(e.target.files);
-    e.target.value = "";
-  }
-
-  function handleDrop(e: DragEvent<HTMLDivElement>) {
-    e.preventDefault();
-    setDragging(false);
-    void handleFiles(e.dataTransfer.files);
-  }
-
-  function removeSlide(idx: number) {
-    const nextImages = images.filter((_, i) => i !== idx);
-    const nextTypes = mediaTypes.filter((_, i) => i !== idx);
-    onChange({
-      ...value,
-      images: nextImages,
-      image_media_type: nextTypes[0] || "image/jpeg",
-      image_media_types: nextTypes,
-    });
   }
 
   return (
     <div className="field-group">
       <div className="field">
-        <label>Carousel Slides (2–{MAX_CAROUSEL_IMAGES} images)</label>
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={handleDrop}
-          style={{
-            padding: "12px",
-            border: `1px dashed ${dragging ? "#6ee7b7" : "#444"}`,
-            borderRadius: "6px",
-            background: dragging ? "rgba(110, 231, 183, 0.06)" : "transparent",
-          }}
-        >
-          <input
-            type="file"
-            accept="image/*"
-            multiple
-            onChange={handleInputChange}
-            disabled={images.length >= MAX_CAROUSEL_IMAGES}
-          />
-          <p className="field-helper" style={{ marginTop: "6px" }}>
-            Select or drag up to {MAX_CAROUSEL_IMAGES} slides ({images.length}/{MAX_CAROUSEL_IMAGES} added).
-          </p>
-        </div>
-
-        {error && <p style={{ color: "#e5484d", fontSize: "0.85em", marginTop: "6px" }}>{error}</p>}
-
-        {images.length > 0 && (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "10px" }}>
-            {images.map((img, idx) => (
-              <div key={idx} style={{ padding: "6px", border: "1px solid #38393d", borderRadius: "4px", width: "110px" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.75rem", marginBottom: "4px" }}>
-                  <span>Slide {idx + 1}</span>
-                  <button
-                    type="button"
-                    onClick={() => removeSlide(idx)}
-                    style={{ color: "#e5484d", background: "none", border: "none", cursor: "pointer", padding: 0 }}
-                  >
-                    ×
-                  </button>
-                </div>
+        <label>Carousel Images (2-10 cards)</label>
+        {images.map((img, idx) => (
+          <div key={idx} style={{ marginBottom: "12px", padding: "8px", border: "1px solid #38393d", borderRadius: "4px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "8px" }}>
+              <span>Card {idx + 1}</span>
+              {images.length > 2 && (
+                <button type="button" onClick={() => removeSlot(idx)} style={{ fontSize: "0.8rem", color: "#e5484d", background: "none", border: "none", cursor: "pointer" }}>
+                  Remove
+                </button>
+              )}
+            </div>
+            <input type="file" accept="image/*" onChange={(e) => handleImageUpload(idx, e)} required={!img} />
+            {img && (
+              <div style={{ marginTop: "8px" }}>
                 <img
-                  src={`data:${mediaTypes[idx] || value.image_media_type || "image/jpeg"};base64,${img}`}
-                  alt={`Slide ${idx + 1}`}
-                  style={{ width: "100%", height: "80px", objectFit: "cover", borderRadius: "3px" }}
+                  src={`data:${value.image_media_type || "image/png"};base64,${img}`}
+                  alt={`Card ${idx + 1}`}
+                  style={{ maxWidth: "100%", maxHeight: "150px", objectFit: "contain", border: "1px solid #444", borderRadius: "4px" }}
                 />
               </div>
-            ))}
+            )}
           </div>
+        ))}
+
+        {images.length < 10 && (
+          <button type="button" onClick={addSlot} style={{ fontSize: "0.8rem", padding: "4px 8px" }}>
+            + Add Card
+          </button>
         )}
       </div>
     </div>

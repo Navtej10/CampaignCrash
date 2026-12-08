@@ -1,15 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  type LLMHealthStatus,
   RateLimitError,
-  fetchCreativeReading,
   getHealth,
-  getLLMHealth,
   retestCampaign,
   retryAnalysisStream,
   runCrashTestStream,
 } from "./api/client";
-import CreativeReadingReview from "./components/CreativeReadingReview";
 import DeltaPanel from "./components/DeltaPanel";
 import ErrorBanner from "./components/ErrorBanner";
 import FixSuggestions from "./components/FixSuggestions";
@@ -17,16 +13,16 @@ import IssuesTab from "./components/IssuesTab";
 import OverviewTab from "./components/OverviewTab";
 import PersonasTab from "./components/PersonasTab";
 import ResultsTabs, { type ResultsTabId, type ResultsTabItem } from "./components/ResultsTabs";
-import UploadForm, { hasCampaignImages } from "./components/UploadForm";
+import UploadForm from "./components/UploadForm";
 import { BentoSection } from "./components/landing/BentoSection";
 import { ExampleReportsSection } from "./components/landing/ExampleReportsSection";
 import { HeroSection } from "./components/landing/HeroSection";
 import { PillNav } from "./components/ui";
+import { DEMO_MOCK_RESULT } from "./data/demoMockResult";
 import type {
   CampaignInput,
   ChangelogEntry,
   CrashTestResult,
-  CreativeReading,
   FixSuggestion,
   RetestDelta,
   StreamEvent,
@@ -55,7 +51,6 @@ const DEMO_CAMPAIGN: CampaignInput = {
 
 const EMPTY_RESULT: CrashTestResult = {
   run_id: null,
-  creative_reading: null,
   brief: null,
   personas: [],
   reactions: [],
@@ -105,14 +100,12 @@ export default function App() {
   const [rateLimitError, setRateLimitError] = useState<RateLimitError | null>(null);
   const [preflightWarning, setPreflightWarning] = useState<string | null>(null);
   const [lightMode, setLightMode] = useState(false);
-  const [llmHealth, setLlmHealth] = useState<LLMHealthStatus | null>(null);
-  const [reviewBeforeRun, setReviewBeforeRun] = useState(false);
-  const [pendingReview, setPendingReview] = useState<{ input: CampaignInput; reading: CreativeReading } | null>(null);
   const [includeStressTests, setIncludeStressTests] = useState(false);
   const [stageErrors, setStageErrors] = useState<Record<string, string>>({});
   const [runStageLabel, setRunStageLabel] = useState<string | null>(null);
   const [focusedClusterLabel, setFocusedClusterLabel] = useState<string | null>(null);
   const [focusedChangelogIndex, setFocusedChangelogIndex] = useState<number | null>(null);
+  const [demoMode, setDemoMode] = useState<"live" | "mock">("live");
 
   const reportTopRef = useRef<HTMLDivElement | null>(null);
 
@@ -125,12 +118,6 @@ export default function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
 
-  function refreshLLMHealth() {
-    getLLMHealth()
-      .then((lh) => setLlmHealth(lh))
-      .catch(() => {});
-  }
-
   useEffect(() => {
     if (!isWorkspace) return;
     getHealth()
@@ -140,7 +127,6 @@ export default function App() {
         }
       })
       .catch(() => {});
-    refreshLLMHealth();
   }, [isWorkspace]);
 
   const effectiveTab: ResultsTabId =
@@ -153,8 +139,8 @@ export default function App() {
     const el = reportTopRef.current;
     if (el) {
       const rect = el.getBoundingClientRect();
-      if (rect.top < 148 || window.scrollY > 120) {
-        const targetY = Math.max(0, window.scrollY + rect.top - 156);
+      if (rect.top < 156 || window.scrollY > 120) {
+        const targetY = Math.max(0, window.scrollY + rect.top - 168);
         window.scrollTo({ top: targetY, behavior: prefersReduced ? "auto" : "smooth" });
       }
     }
@@ -214,9 +200,7 @@ export default function App() {
       return;
     }
 
-    if (event.type === "creative_reading") {
-      setRunStageLabel("Reading creative images...");
-    } else if (event.type === "brief") {
+    if (event.type === "brief") {
       setRunStageLabel("Understanding campaign...");
     } else if (event.type === "persona") {
       setRunStageLabel("Generating personas...");
@@ -238,9 +222,7 @@ export default function App() {
     setResult((prev) => {
       if (!prev) return prev;
 
-      if (event.type === "creative_reading") {
-        return { ...prev, creative_reading: event.data };
-      } else if (event.type === "brief") {
+      if (event.type === "brief") {
         return { ...prev, brief: event.data };
       } else if (event.type === "persona") {
         return { ...prev, personas: [...prev.personas, event.data] };
@@ -275,17 +257,24 @@ export default function App() {
     });
   }
 
-  async function executeCrashTestStream(input: CampaignInput) {
-    setIsRunning(true);
+  async function handleSubmit(input: CampaignInput) {
     setError(null);
     setRateLimitError(null);
     setPreflightWarning(null);
     setStageErrors({});
-    setRunStageLabel("Understanding campaign...");
     setRetestDelta(null);
     setFocusedClusterLabel(null);
     setFocusedChangelogIndex(null);
     setRunInput(structuredClone(input));
+
+    if (demoMode === "mock") {
+      setResult(DEMO_MOCK_RESULT);
+      navigateToTab("overview");
+      return;
+    }
+
+    setIsRunning(true);
+    setRunStageLabel("Understanding campaign...");
     setResult({ ...EMPTY_RESULT });
     navigateToTab("overview");
     try {
@@ -299,40 +288,7 @@ export default function App() {
     } finally {
       setIsRunning(false);
       setRunStageLabel(null);
-      refreshLLMHealth();
     }
-  }
-
-  async function handleSubmit(input: CampaignInput) {
-    setPendingReview(null);
-    setError(null);
-    setRateLimitError(null);
-
-    if (hasCampaignImages(input) && !input.creative_reading) {
-      setIsRunning(true);
-      setRunStageLabel("Reading creative images...");
-      try {
-        const reading = await fetchCreativeReading(input);
-        if (reading && (reading.needs_review || reviewBeforeRun)) {
-          setPendingReview({ input, reading });
-          setIsRunning(false);
-          setRunStageLabel(null);
-          return;
-        }
-        await executeCrashTestStream(reading ? { ...input, creative_reading: reading } : input);
-      } catch (err) {
-        if (err instanceof RateLimitError) {
-          setRateLimitError(err);
-        } else {
-          setError(err instanceof Error ? err.message : "Failed to read creative images.");
-        }
-        setIsRunning(false);
-        setRunStageLabel(null);
-      }
-      return;
-    }
-
-    await executeCrashTestStream(input);
   }
 
   async function handleRetryAnalysis() {
@@ -387,10 +343,9 @@ export default function App() {
         };
       }
 
-      const content = { ...(prev.advertisement_content || {}) } as Record<string, unknown>;
+      const content = { ...(prev.advertisement_content || {}) };
       if (prev.ad_format === "text_copy") {
-        const cur = typeof content.text === "string" ? content.text : "";
-        content.text = cur ? `${cur}\n\n${fix.suggestion}` : fix.suggestion;
+        content.text = content.text ? `${content.text}\n\n${fix.suggestion}` : fix.suggestion;
       } else if (prev.ad_format === "cta_banner") {
         if (targetLower.includes("button") || targetLower.includes("cta")) {
           content.button_text = fix.suggestion;
@@ -405,22 +360,20 @@ export default function App() {
         } else if (targetLower.includes("preview")) {
           content.preview_text = fix.suggestion;
         } else {
-          const cur = typeof content.body === "string" ? content.body : "";
-          content.body = cur ? `${cur}\n\n${fix.suggestion}` : fix.suggestion;
+          content.body = content.body ? `${content.body}\n\n${fix.suggestion}` : fix.suggestion;
         }
       } else if (prev.ad_format === "search_ad") {
         if (targetLower.includes("headline")) {
-          const headlines = Array.isArray(content.headlines) ? [...(content.headlines as string[])] : [""];
+          const headlines = [...(content.headlines || [""])];
           headlines[0] = fix.suggestion.slice(0, 30);
           content.headlines = headlines;
         } else {
-          const descriptions = Array.isArray(content.descriptions) ? [...(content.descriptions as string[])] : [""];
+          const descriptions = [...(content.descriptions || [""])];
           descriptions[0] = fix.suggestion.slice(0, 90);
           content.descriptions = descriptions;
         }
       } else if (prev.ad_format === "audio") {
-        const cur = typeof content.script === "string" ? content.script : "";
-        content.script = cur ? `${cur}\n\n${fix.suggestion}` : fix.suggestion;
+        content.script = content.script ? `${content.script}\n\n${fix.suggestion}` : fix.suggestion;
       }
       return { ...prev, advertisement_content: content };
     });
@@ -531,6 +484,24 @@ export default function App() {
     setRateLimitError(null);
   }
 
+  function handleClear() {
+    setForm(initialForm);
+    setResult(null);
+    setRunInput(null);
+    setRetestDelta(null);
+    setError(null);
+    setRateLimitError(null);
+    setPreflightWarning(null);
+    setStageErrors({});
+    setRunStageLabel(null);
+    setFocusedClusterLabel(null);
+    setFocusedChangelogIndex(null);
+    setActiveTab("overview");
+    if (typeof window !== "undefined" && window.location.hash !== "#/app") {
+      window.location.hash = "#/app";
+    }
+  }
+
   function handleDismissError() {
     setError(null);
     setRateLimitError(null);
@@ -629,10 +600,8 @@ export default function App() {
     );
   }
 
-  const showResultsTabs = Boolean(result && (hasAnyResultData || isRunning));
-
   return (
-    <div className="app">
+    <div className="app" style={{ paddingTop: "80px" }}>
       <a href="#workspace-main" className="skip-link">
         Skip to workspace
       </a>
@@ -654,14 +623,12 @@ export default function App() {
             isRunning={isRunning}
             isRetesting={isRetesting}
             runStageLabel={runStageLabel}
-            reviewBeforeRun={reviewBeforeRun}
-            onReviewBeforeRunChange={setReviewBeforeRun}
           />
         </aside>
 
         <main
           id="workspace-main"
-          className={`app-report ${showResultsTabs ? "app-report--with-tabs" : ""}`}
+          className={`app-report ${result && (hasAnyResultData || isRunning) ? "app-report--with-tabs" : ""}`}
         >
           <div className="report-container" ref={reportTopRef}>
             <ErrorBanner
@@ -689,33 +656,6 @@ export default function App() {
               </div>
             )}
 
-            {pendingReview && (
-              <CreativeReadingReview
-                input={pendingReview.input}
-                reading={pendingReview.reading}
-                onCancel={() => setPendingReview(null)}
-                onConfirm={(updatedReading) => {
-                  const nextInput: CampaignInput = {
-                    ...pendingReview.input,
-                    creative_reading: updatedReading,
-                  };
-                  setPendingReview(null);
-                  void executeCrashTestStream(nextInput);
-                }}
-              />
-            )}
-
-            {llmHealth && !llmHealth.mock_mode && (
-              <div className="assumptions-row" style={{ marginBottom: "8px" }}>
-                <span
-                  className="assumption-chip"
-                  title={`${llmHealth.provider} (${llmHealth.model}) · ${llmHealth.remaining_requests_today}/${llmHealth.daily_limit} daily requests left`}
-                >
-                  ~{Math.floor(llmHealth.remaining_requests_today / (lightMode ? 12 : 20))} runs left today
-                </span>
-              </div>
-            )}
-
             {!hasAnyResultData && !isRunning && (
               <>
                 {(lightMode || result?.light_mode) && (
@@ -734,9 +674,37 @@ export default function App() {
                     <p className="empty-state__sub">
                       See where your ad loses attention, triggers skepticism, or breaks on the landing page.
                     </p>
-                    <button type="button" className="demo-button" onClick={handleLoadDemo}>
-                      Load demo campaign
-                    </button>
+                    <div className="demo-actions">
+                      <button type="button" className="demo-button" onClick={handleLoadDemo}>
+                        {demoMode === "mock" ? "Load demo campaign (Mock)" : "Load demo campaign"}
+                      </button>
+                      <div className="demo-mode-toggle" role="radiogroup" aria-label="Demo campaign mode">
+                        <label
+                          className={`demo-mode-option ${demoMode === "live" ? "demo-mode-option--active" : ""}`}
+                        >
+                          <input
+                            type="radio"
+                            name="demo-mode"
+                            value="live"
+                            checked={demoMode === "live"}
+                            onChange={() => setDemoMode("live")}
+                          />
+                          <span>Form only</span>
+                        </label>
+                        <label
+                          className={`demo-mode-option ${demoMode === "mock" ? "demo-mode-option--active" : ""}`}
+                        >
+                          <input
+                            type="radio"
+                            name="demo-mode"
+                            value="mock"
+                            checked={demoMode === "mock"}
+                            onChange={() => setDemoMode("mock")}
+                          />
+                          <span>Mock mode (instant UI, no API)</span>
+                        </label>
+                      </div>
+                    </div>
                   </div>
 
                   <ol className="steps-strip">
@@ -763,6 +731,8 @@ export default function App() {
                   tabs={tabs}
                   activeTab={effectiveTab}
                   onSelectTab={navigateToTab}
+                  onClear={!isRunning ? handleClear : undefined}
+                  isClearDisabled={isRunning || isRetesting}
                 />
 
                 <div
