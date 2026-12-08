@@ -1,23 +1,23 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
+  type LLMHealthStatus,
   RateLimitError,
+  fetchCreativeReading,
   getHealth,
+  getLLMHealth,
   retestCampaign,
   retryAnalysisStream,
   runCrashTestStream,
 } from "./api/client";
-import AgeGroupBreakdownPanel from "./components/AgeGroupBreakdownPanel";
-import CampaignBriefCard from "./components/CampaignBriefCard";
-import ConfusionClusters from "./components/ConfusionClusters";
+import CreativeReadingReview from "./components/CreativeReadingReview";
 import DeltaPanel from "./components/DeltaPanel";
-import DisagreementPanel from "./components/DisagreementPanel";
 import ErrorBanner from "./components/ErrorBanner";
 import FixSuggestions from "./components/FixSuggestions";
-import HeadlineMetricsPanel from "./components/HeadlineMetricsPanel";
-import PersonaCard from "./components/PersonaCard";
-import ScoreBar from "./components/ScoreBar";
-import StrengthsPanel from "./components/StrengthsPanel";
-import UploadForm from "./components/UploadForm";
+import IssuesTab from "./components/IssuesTab";
+import OverviewTab from "./components/OverviewTab";
+import PersonasTab from "./components/PersonasTab";
+import ResultsTabs, { type ResultsTabId, type ResultsTabItem } from "./components/ResultsTabs";
+import UploadForm, { hasCampaignImages } from "./components/UploadForm";
 import { BentoSection } from "./components/landing/BentoSection";
 import { ExampleReportsSection } from "./components/landing/ExampleReportsSection";
 import { HeroSection } from "./components/landing/HeroSection";
@@ -26,9 +26,8 @@ import type {
   CampaignInput,
   ChangelogEntry,
   CrashTestResult,
+  CreativeReading,
   FixSuggestion,
-  PersonaKind,
-  PersonaReaction,
   RetestDelta,
   StreamEvent,
 } from "./types";
@@ -54,14 +53,9 @@ const DEMO_CAMPAIGN: CampaignInput = {
   campaign_objective: "Get app installs and funded accounts",
 };
 
-const PERSONA_KIND_GROUPS: { kind: PersonaKind; label: string }[] = [
-  { kind: "audience", label: "Audience" },
-  { kind: "contrast", label: "Contrast" },
-  { kind: "off_target", label: "Off-target" },
-];
-
 const EMPTY_RESULT: CrashTestResult = {
   run_id: null,
+  creative_reading: null,
   brief: null,
   personas: [],
   reactions: [],
@@ -79,12 +73,27 @@ const EMPTY_RESULT: CrashTestResult = {
   assumptions: [],
 };
 
+const VALID_TABS: ResultsTabId[] = ["overview", "personas", "issues", "fixes", "compare"];
+
 function getIsWorkspaceHash(): boolean {
   return typeof window !== "undefined" && window.location.hash.startsWith("#/app");
 }
 
+function getTabFromHash(): ResultsTabId {
+  if (typeof window === "undefined") return "overview";
+  const match = window.location.hash.match(/^#\/app\/([a-z]+)/i);
+  if (match) {
+    const candidate = match[1].toLowerCase() as ResultsTabId;
+    if (VALID_TABS.includes(candidate)) {
+      return candidate;
+    }
+  }
+  return "overview";
+}
+
 export default function App() {
   const [isWorkspace, setIsWorkspace] = useState<boolean>(getIsWorkspaceHash);
+  const [activeTab, setActiveTab] = useState<ResultsTabId>(getTabFromHash);
   const [form, setForm] = useState<CampaignInput>(initialForm);
   const [result, setResult] = useState<CrashTestResult | null>(null);
   const [runInput, setRunInput] = useState<CampaignInput | null>(null);
@@ -96,17 +105,31 @@ export default function App() {
   const [rateLimitError, setRateLimitError] = useState<RateLimitError | null>(null);
   const [preflightWarning, setPreflightWarning] = useState<string | null>(null);
   const [lightMode, setLightMode] = useState(false);
+  const [llmHealth, setLlmHealth] = useState<LLMHealthStatus | null>(null);
+  const [reviewBeforeRun, setReviewBeforeRun] = useState(false);
+  const [pendingReview, setPendingReview] = useState<{ input: CampaignInput; reading: CreativeReading } | null>(null);
   const [includeStressTests, setIncludeStressTests] = useState(false);
   const [stageErrors, setStageErrors] = useState<Record<string, string>>({});
   const [runStageLabel, setRunStageLabel] = useState<string | null>(null);
+  const [focusedClusterLabel, setFocusedClusterLabel] = useState<string | null>(null);
+  const [focusedChangelogIndex, setFocusedChangelogIndex] = useState<number | null>(null);
+
+  const reportTopRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     function onHashChange() {
       setIsWorkspace(getIsWorkspaceHash());
+      setActiveTab(getTabFromHash());
     }
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
+
+  function refreshLLMHealth() {
+    getLLMHealth()
+      .then((lh) => setLlmHealth(lh))
+      .catch(() => {});
+  }
 
   useEffect(() => {
     if (!isWorkspace) return;
@@ -117,7 +140,46 @@ export default function App() {
         }
       })
       .catch(() => {});
+    refreshLLMHealth();
   }, [isWorkspace]);
+
+  const effectiveTab: ResultsTabId =
+    activeTab === "compare" && !retestDelta ? "overview" : activeTab;
+
+  function scrollReportToTop() {
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const el = reportTopRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.top < 148 || window.scrollY > 120) {
+        const targetY = Math.max(0, window.scrollY + rect.top - 156);
+        window.scrollTo({ top: targetY, behavior: prefersReduced ? "auto" : "smooth" });
+      }
+    }
+  }
+
+  function navigateToTab(tab: ResultsTabId) {
+    setActiveTab(tab);
+    const targetHash = `#/app/${tab}`;
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+    if (tab !== "issues") setFocusedClusterLabel(null);
+    if (tab !== "fixes") setFocusedChangelogIndex(null);
+    scrollReportToTop();
+  }
+
+  function handleOpenIssue(clusterLabel: string) {
+    setFocusedClusterLabel(clusterLabel);
+    navigateToTab("issues");
+  }
+
+  function handleOpenFix(changelogIndex: number) {
+    setFocusedChangelogIndex(changelogIndex);
+    navigateToTab("fixes");
+  }
 
   function handleNavigateSection(sectionId: string) {
     if (getIsWorkspaceHash()) {
@@ -138,7 +200,9 @@ export default function App() {
       if (event.data.warning) {
         setPreflightWarning(event.data.warning);
       }
-      setResult((prev) => (prev ? { ...prev, run_id: event.data.run_id, light_mode: event.data.light_mode } : prev));
+      setResult((prev) =>
+        prev ? { ...prev, run_id: event.data.run_id, light_mode: event.data.light_mode } : prev
+      );
       return;
     }
     if (event.type === "error") {
@@ -150,7 +214,9 @@ export default function App() {
       return;
     }
 
-    if (event.type === "brief") {
+    if (event.type === "creative_reading") {
+      setRunStageLabel("Reading creative images...");
+    } else if (event.type === "brief") {
       setRunStageLabel("Understanding campaign...");
     } else if (event.type === "persona") {
       setRunStageLabel("Generating personas...");
@@ -172,7 +238,9 @@ export default function App() {
     setResult((prev) => {
       if (!prev) return prev;
 
-      if (event.type === "brief") {
+      if (event.type === "creative_reading") {
+        return { ...prev, creative_reading: event.data };
+      } else if (event.type === "brief") {
         return { ...prev, brief: event.data };
       } else if (event.type === "persona") {
         return { ...prev, personas: [...prev.personas, event.data] };
@@ -207,7 +275,7 @@ export default function App() {
     });
   }
 
-  async function handleSubmit(input: CampaignInput) {
+  async function executeCrashTestStream(input: CampaignInput) {
     setIsRunning(true);
     setError(null);
     setRateLimitError(null);
@@ -215,8 +283,11 @@ export default function App() {
     setStageErrors({});
     setRunStageLabel("Understanding campaign...");
     setRetestDelta(null);
+    setFocusedClusterLabel(null);
+    setFocusedChangelogIndex(null);
     setRunInput(structuredClone(input));
     setResult({ ...EMPTY_RESULT });
+    navigateToTab("overview");
     try {
       await runCrashTestStream(input, handleStreamEvent);
     } catch (err) {
@@ -228,7 +299,40 @@ export default function App() {
     } finally {
       setIsRunning(false);
       setRunStageLabel(null);
+      refreshLLMHealth();
     }
+  }
+
+  async function handleSubmit(input: CampaignInput) {
+    setPendingReview(null);
+    setError(null);
+    setRateLimitError(null);
+
+    if (hasCampaignImages(input) && !input.creative_reading) {
+      setIsRunning(true);
+      setRunStageLabel("Reading creative images...");
+      try {
+        const reading = await fetchCreativeReading(input);
+        if (reading && (reading.needs_review || reviewBeforeRun)) {
+          setPendingReview({ input, reading });
+          setIsRunning(false);
+          setRunStageLabel(null);
+          return;
+        }
+        await executeCrashTestStream(reading ? { ...input, creative_reading: reading } : input);
+      } catch (err) {
+        if (err instanceof RateLimitError) {
+          setRateLimitError(err);
+        } else {
+          setError(err instanceof Error ? err.message : "Failed to read creative images.");
+        }
+        setIsRunning(false);
+        setRunStageLabel(null);
+      }
+      return;
+    }
+
+    await executeCrashTestStream(input);
   }
 
   async function handleRetryAnalysis() {
@@ -240,16 +344,16 @@ export default function App() {
     setResult((prev) =>
       prev
         ? {
-          ...prev,
-          confusion_clusters: [],
-          disagreements: [],
-          strengths: [],
-          scores: [],
-          issues: [],
-          rewrite: null,
-          fixes: [],
-          summary: "",
-        }
+            ...prev,
+            confusion_clusters: [],
+            disagreements: [],
+            strengths: [],
+            scores: [],
+            issues: [],
+            rewrite: null,
+            fixes: [],
+            summary: "",
+          }
         : prev
     );
     try {
@@ -268,7 +372,7 @@ export default function App() {
   function handleApplyFix(fix: FixSuggestion): "patched" | "copied" {
     if (form.ad_format === "single_image" || form.ad_format === "carousel" || form.ad_format === "video") {
       if (navigator.clipboard) {
-        navigator.clipboard.writeText(fix.suggestion).catch(() => { });
+        navigator.clipboard.writeText(fix.suggestion).catch(() => {});
       }
       return "copied";
     }
@@ -283,9 +387,10 @@ export default function App() {
         };
       }
 
-      const content = { ...(prev.advertisement_content || {}) };
+      const content = { ...(prev.advertisement_content || {}) } as Record<string, unknown>;
       if (prev.ad_format === "text_copy") {
-        content.text = content.text ? `${content.text}\n\n${fix.suggestion}` : fix.suggestion;
+        const cur = typeof content.text === "string" ? content.text : "";
+        content.text = cur ? `${cur}\n\n${fix.suggestion}` : fix.suggestion;
       } else if (prev.ad_format === "cta_banner") {
         if (targetLower.includes("button") || targetLower.includes("cta")) {
           content.button_text = fix.suggestion;
@@ -300,20 +405,22 @@ export default function App() {
         } else if (targetLower.includes("preview")) {
           content.preview_text = fix.suggestion;
         } else {
-          content.body = content.body ? `${content.body}\n\n${fix.suggestion}` : fix.suggestion;
+          const cur = typeof content.body === "string" ? content.body : "";
+          content.body = cur ? `${cur}\n\n${fix.suggestion}` : fix.suggestion;
         }
       } else if (prev.ad_format === "search_ad") {
         if (targetLower.includes("headline")) {
-          const headlines = [...(content.headlines || [""])];
+          const headlines = Array.isArray(content.headlines) ? [...(content.headlines as string[])] : [""];
           headlines[0] = fix.suggestion.slice(0, 30);
           content.headlines = headlines;
         } else {
-          const descriptions = [...(content.descriptions || [""])];
+          const descriptions = Array.isArray(content.descriptions) ? [...(content.descriptions as string[])] : [""];
           descriptions[0] = fix.suggestion.slice(0, 90);
           content.descriptions = descriptions;
         }
       } else if (prev.ad_format === "audio") {
-        content.script = content.script ? `${content.script}\n\n${fix.suggestion}` : fix.suggestion;
+        const cur = typeof content.script === "string" ? content.script : "";
+        content.script = cur ? `${cur}\n\n${fix.suggestion}` : fix.suggestion;
       }
       return { ...prev, advertisement_content: content };
     });
@@ -406,6 +513,7 @@ export default function App() {
       setRunInput(structuredClone(form));
       setResult(rt.result);
       setRetestDelta(rt.delta);
+      navigateToTab("compare");
     } catch (err) {
       if (err instanceof RateLimitError) {
         setRateLimitError(err);
@@ -439,45 +547,71 @@ export default function App() {
 
   const hasAnyResultData = Boolean(
     result &&
-    (result.brief ||
-      result.personas.length > 0 ||
-      result.reactions.length > 0 ||
-      result.summary ||
-      result.scores.length > 0 ||
-      result.fixes.length > 0 ||
-      result.headline_metrics ||
-      result.confusion_clusters.length > 0 ||
-      result.strengths.length > 0)
+      (result.brief ||
+        result.personas.length > 0 ||
+        result.reactions.length > 0 ||
+        result.summary ||
+        result.scores.length > 0 ||
+        result.fixes.length > 0 ||
+        result.headline_metrics ||
+        result.confusion_clusters.length > 0 ||
+        result.strengths.length > 0)
   );
-
-  const reactionList = result?.reactions ?? [];
-
-  function getReactionKind(reaction: PersonaReaction): PersonaKind | undefined {
-    return (
-      reaction.kind ||
-      result?.personas.find((p) => p.id === reaction.persona_id)?.kind
-    );
-  }
-
-  const audienceReactions = reactionList.filter((r) => getReactionKind(r) === "audience");
-  const stressTestGroups = PERSONA_KIND_GROUPS.filter((g) => g.kind !== "audience")
-    .map((group) => ({
-      ...group,
-      items: reactionList.filter((r) => getReactionKind(r) === group.kind),
-    }))
-    .filter((g) => g.items.length > 0);
-  const ungroupedReactions = reactionList.filter((r) => !getReactionKind(r));
-
-  const stopCount = audienceReactions.filter((r) => r.would_stop).length;
-  const continueCount = audienceReactions.filter((r) => r.would_continue).length;
-  const highTrustCount = audienceReactions.filter((r) => r.trust_level === "high").length;
 
   function handleOpenExampleCampaign(input: CampaignInput) {
     setForm(input);
     setError(null);
-    window.location.hash = "#/app";
+    window.location.hash = "#/app/overview";
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
+
+  const personasCount = result ? result.reactions.length || result.personas.length : 0;
+  const issuesCount = result ? result.confusion_clusters.length : 0;
+  const fixesCount = result
+    ? result.rewrite
+      ? result.rewrite.changelog.length
+      : result.fixes.length
+    : 0;
+
+  const tabs: ResultsTabItem[] = [
+    {
+      id: "overview",
+      label: "Overview",
+      isStreaming: isRunning && (!result?.summary || !result?.headline_metrics || result.scores.length === 0),
+    },
+    {
+      id: "personas",
+      label: "Personas",
+      count: personasCount,
+      isStreaming:
+        isRunning &&
+        (!result || result.personas.length === 0 || result.reactions.length < result.personas.length),
+    },
+    {
+      id: "issues",
+      label: "Issues",
+      count: issuesCount,
+      isStreaming:
+        isRunning &&
+        (!result || (result.confusion_clusters.length === 0 && result.strengths.length === 0 && !result.summary)),
+    },
+    {
+      id: "fixes",
+      label: "Fixes",
+      count: fixesCount,
+      isStreaming:
+        isRunning &&
+        (!result || (!result.rewrite && result.fixes.length === 0 && !result.summary)),
+    },
+    ...(retestDelta
+      ? [
+          {
+            id: "compare" as const,
+            label: "Compare",
+          },
+        ]
+      : []),
+  ];
 
   if (!isWorkspace) {
     return (
@@ -495,8 +629,10 @@ export default function App() {
     );
   }
 
+  const showResultsTabs = Boolean(result && (hasAnyResultData || isRunning));
+
   return (
-    <div className="app" style={{ paddingTop: "80px" }}>
+    <div className="app">
       <a href="#workspace-main" className="skip-link">
         Skip to workspace
       </a>
@@ -518,11 +654,16 @@ export default function App() {
             isRunning={isRunning}
             isRetesting={isRetesting}
             runStageLabel={runStageLabel}
+            reviewBeforeRun={reviewBeforeRun}
+            onReviewBeforeRunChange={setReviewBeforeRun}
           />
         </aside>
 
-        <main id="workspace-main" className="app-report">
-          <div className="report-container">
+        <main
+          id="workspace-main"
+          className={`app-report ${showResultsTabs ? "app-report--with-tabs" : ""}`}
+        >
+          <div className="report-container" ref={reportTopRef}>
             <ErrorBanner
               error={error}
               rateLimitError={rateLimitError}
@@ -548,242 +689,165 @@ export default function App() {
               </div>
             )}
 
-            {(lightMode || result?.light_mode) && (
-              <div className="assumptions-row" style={{ marginBottom: "12px" }}>
-                <span className="assumption-chip" title="DEV_LIGHT_MODE=1: reduced persona roster (2 audience, 1 contrast, 1 off-target)">
-                  Light mode
+            {pendingReview && (
+              <CreativeReadingReview
+                input={pendingReview.input}
+                reading={pendingReview.reading}
+                onCancel={() => setPendingReview(null)}
+                onConfirm={(updatedReading) => {
+                  const nextInput: CampaignInput = {
+                    ...pendingReview.input,
+                    creative_reading: updatedReading,
+                  };
+                  setPendingReview(null);
+                  void executeCrashTestStream(nextInput);
+                }}
+              />
+            )}
+
+            {llmHealth && !llmHealth.mock_mode && (
+              <div className="assumptions-row" style={{ marginBottom: "8px" }}>
+                <span
+                  className="assumption-chip"
+                  title={`${llmHealth.provider} (${llmHealth.model}) · ${llmHealth.remaining_requests_today}/${llmHealth.daily_limit} daily requests left`}
+                >
+                  ~{Math.floor(llmHealth.remaining_requests_today / (lightMode ? 12 : 20))} runs left today
                 </span>
               </div>
             )}
 
             {!hasAnyResultData && !isRunning && (
-              <div className="empty-state">
-                <div className="empty-state__hero">
-                  <h1 className="empty-state__title">Test your campaign before you spend</h1>
-                  <p className="empty-state__sub">
-                    See where your ad loses attention, triggers skepticism, or breaks on the landing page.
-                  </p>
-                  <button
-                    type="button"
-                    className="demo-button"
-                    onClick={handleLoadDemo}
-                  >
-                    Load demo campaign
-                  </button>
-                </div>
-
-                <ol className="steps-strip">
-                  <li className="steps-strip__item">
-                    <span className="steps-strip__num">1</span>
-                    <span className="steps-strip__text">Personas are built from your audience</span>
-                  </li>
-                  <li className="steps-strip__item">
-                    <span className="steps-strip__num">2</span>
-                    <span className="steps-strip__text">They each read the ad independently</span>
-                  </li>
-                  <li className="steps-strip__item">
-                    <span className="steps-strip__num">3</span>
-                    <span className="steps-strip__text">You see where it breaks and what to fix</span>
-                  </li>
-                </ol>
-              </div>
-            )}
-
-            {isRunning && (
-              <div className="running-banner">
-                <span className="spinner" aria-hidden="true" />
-                <span>
-                  {runStageLabel || "Running personas against the campaign…"}
-                  {result && result.personas.length > 0 && (
-                    <span className="running-banner__counts">
-                      {" "}({result.personas.length} personas generated, {result.reactions.length} reacted)
+              <>
+                {(lightMode || result?.light_mode) && (
+                  <div className="assumptions-row">
+                    <span
+                      className="assumption-chip"
+                      title="DEV_LIGHT_MODE=1: reduced persona roster (2 audience, 1 contrast, 1 off-target)"
+                    >
+                      Light mode
                     </span>
-                  )}
-                </span>
-              </div>
-            )}
-
-            {result && hasAnyResultData && (
-              <div className="report">
-                {result.assumptions && result.assumptions.length > 0 && (
-                  <div className="assumptions-row" aria-label="Inferred assumptions">
-                    {result.assumptions.map((a) => (
-                      <span key={a} className="assumption-chip">
-                        {a}
-                      </span>
-                    ))}
                   </div>
                 )}
-                {result.brief && <CampaignBriefCard brief={result.brief} />}
-                {result.summary && <p className="report__summary">{result.summary}</p>}
+                <div className="empty-state">
+                  <div className="empty-state__hero">
+                    <h1 className="empty-state__title">Test your campaign before you spend</h1>
+                    <p className="empty-state__sub">
+                      See where your ad loses attention, triggers skepticism, or breaks on the landing page.
+                    </p>
+                    <button type="button" className="demo-button" onClick={handleLoadDemo}>
+                      Load demo campaign
+                    </button>
+                  </div>
 
-                {result.headline_metrics && (
-                  <section className="report__section">
-                    <h2>Headline metrics</h2>
-                    <HeadlineMetricsPanel metrics={result.headline_metrics} />
-                  </section>
-                )}
+                  <ol className="steps-strip">
+                    <li className="steps-strip__item">
+                      <span className="steps-strip__num">1</span>
+                      <span className="steps-strip__text">Personas are built from your audience</span>
+                    </li>
+                    <li className="steps-strip__item">
+                      <span className="steps-strip__num">2</span>
+                      <span className="steps-strip__text">They each read the ad independently</span>
+                    </li>
+                    <li className="steps-strip__item">
+                      <span className="steps-strip__num">3</span>
+                      <span className="steps-strip__text">You see where it breaks and what to fix</span>
+                    </li>
+                  </ol>
+                </div>
+              </>
+            )}
 
-                {retestDelta && (
-                  <section className="report__section">
-                    <h2>Before / After Re-test Delta</h2>
-                    <DeltaPanel delta={retestDelta} />
-                  </section>
-                )}
+            {result && (hasAnyResultData || isRunning) && (
+              <div className="report">
+                <ResultsTabs
+                  tabs={tabs}
+                  activeTab={effectiveTab}
+                  onSelectTab={navigateToTab}
+                />
 
-                {result.scores.length > 0 && (
-                  <section className="report__section">
-                    <h2>Scores</h2>
-                    <p className="scores-helper">All scores: higher is better.</p>
-                    <div className="score-list">
-                      {result.scores.map((s) => (
-                        <ScoreBar key={s.dimension} {...s} />
-                      ))}
-                    </div>
-                  </section>
-                )}
-
-                {result.age_group_breakdown && result.age_group_breakdown.length > 0 && (
-                  <section className="report__section">
-                    <h2>By age group</h2>
-                    <AgeGroupBreakdownPanel
-                      groups={result.age_group_breakdown}
-                      assumption={result.audience_assumption}
+                <div
+                  role="tabpanel"
+                  id={`results-panel-${effectiveTab}`}
+                  aria-labelledby={`results-tab-${effectiveTab}`}
+                  tabIndex={0}
+                  className="results-tabpanel"
+                >
+                  {effectiveTab === "overview" && (
+                    <OverviewTab
+                      result={result}
+                      isRunning={isRunning}
+                      runStageLabel={runStageLabel}
+                      lightMode={lightMode}
+                      onOpenIssue={handleOpenIssue}
+                      onOpenFix={handleOpenFix}
                     />
-                  </section>
-                )}
+                  )}
 
-                {result.strengths.length > 0 && (
-                  <section className="report__section">
-                    <h2>What's working, keep this</h2>
-                    <StrengthsPanel
-                      strengths={result.strengths}
-                      reactions={result.reactions}
+                  {effectiveTab === "personas" && (
+                    <PersonasTab
                       personas={result.personas}
-                    />
-                  </section>
-                )}
-
-                {result.confusion_clusters.length > 0 && (
-                  <section className="report__section">
-                    <h2>Confusion points</h2>
-                    <ConfusionClusters
-                      clusters={result.confusion_clusters}
                       reactions={result.reactions}
-                      personas={result.personas}
+                      ageGroups={result.age_group_breakdown}
+                      audienceAssumption={result.audience_assumption}
+                      isRunning={isRunning}
                     />
-                  </section>
-                )}
+                  )}
 
-                {result.disagreements.length > 0 && (
-                  <section className="report__section">
-                    <h2>Where personas disagree</h2>
-                    <DisagreementPanel
-                      disagreements={result.disagreements}
-                      reactions={result.reactions}
-                      personas={result.personas}
+                  {effectiveTab === "issues" && (
+                    <IssuesTab
+                      result={result}
+                      isRunning={isRunning}
+                      focusedClusterLabel={focusedClusterLabel}
                     />
-                  </section>
-                )}
+                  )}
 
-                {(result.personas.length > 0 || audienceReactions.length > 0) && (
-                  <section className="report__section">
-                    <h2>Persona reactions</h2>
-
-                    <div className="persona-summary-bar" aria-live="polite">
-                      <span className="persona-summary-bar__stat">
-                        <strong>{audienceReactions.length}</strong> audience reacted
-                      </span>
-                      {audienceReactions.length > 0 && (
-                        <>
-                          <span className="persona-summary-bar__sep" aria-hidden="true">·</span>
-                          <span className="persona-summary-bar__stat persona-summary-bar__stat--good">
-                            <strong>{stopCount}</strong> stop scroll
-                          </span>
-                          <span className="persona-summary-bar__sep" aria-hidden="true">·</span>
-                          <span className="persona-summary-bar__stat persona-summary-bar__stat--good">
-                            <strong>{continueCount}</strong> continue
-                          </span>
-                          <span className="persona-summary-bar__sep" aria-hidden="true">·</span>
-                          <span className="persona-summary-bar__stat">
-                            <strong>{highTrustCount}</strong> high trust
-                          </span>
-                        </>
+                  {effectiveTab === "fixes" && (
+                    <div className="tab-panel-stack">
+                      {result.rewrite || result.fixes.length > 0 ? (
+                        <section className="report__section">
+                          <h2>{result.rewrite ? "Suggested rewrite" : "Suggested fixes"}</h2>
+                          <FixSuggestions
+                            fixes={result.fixes}
+                            rewrite={result.rewrite}
+                            issues={result.issues}
+                            form={form}
+                            originalInput={runInput}
+                            adFormat={form.ad_format}
+                            onApplyFix={handleApplyFix}
+                            onApplyAllRewrite={handleApplyAllRewrite}
+                            onApplyChange={handleApplyChange}
+                            onRetest={handleRetest}
+                            canRetest={Boolean(result.run_id)}
+                            includeStressTests={includeStressTests}
+                            onIncludeStressTestsChange={setIncludeStressTests}
+                            isRetesting={isRetesting}
+                            focusedChangelogIndex={focusedChangelogIndex}
+                          />
+                        </section>
+                      ) : (
+                        <div className="tab-empty-state">
+                          {isRunning ? (
+                            <>
+                              <span className="spinner" aria-hidden="true" />
+                              <p>Fixes will appear when the analysis finishes.</p>
+                            </>
+                          ) : (
+                            <p>No fixes were generated for this run.</p>
+                          )}
+                        </div>
                       )}
                     </div>
+                  )}
 
-                    {audienceReactions.length > 0 && (
-                      <div className="persona-group">
-                        <h3 className="persona-group__heading">Audience</h3>
-                        <div className="persona-list">
-                          {audienceReactions.map((r) => (
-                            <PersonaCard
-                              key={r.persona_id}
-                              reaction={r}
-                              persona={result.personas.find((p) => p.id === r.persona_id)}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {ungroupedReactions.length > 0 && (
-                      <div className="persona-group">
-                        <div className="persona-list">
-                          {ungroupedReactions.map((r) => (
-                            <PersonaCard
-                              key={r.persona_id}
-                              reaction={r}
-                              persona={result.personas.find((p) => p.id === r.persona_id)}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </section>
-                )}
-
-                {stressTestGroups.length > 0 && (
-                  <section className="report__section">
-                    <h2>Stress tests</h2>
-                    {stressTestGroups.map((group) => (
-                      <div key={group.kind} className="persona-group">
-                        <h3 className="persona-group__heading">{group.label}</h3>
-                        <div className="persona-list">
-                          {group.items.map((r) => (
-                            <PersonaCard
-                              key={r.persona_id}
-                              reaction={r}
-                              persona={result.personas.find((p) => p.id === r.persona_id)}
-                            />
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </section>
-                )}
-
-                {(result.rewrite || result.fixes.length > 0) && (
-                  <section className="report__section">
-                    <h2>{result.rewrite ? "Suggested rewrite" : "Suggested fixes"}</h2>
-                    <FixSuggestions
-                      fixes={result.fixes}
-                      rewrite={result.rewrite}
-                      issues={result.issues}
-                      form={form}
-                      originalInput={runInput}
-                      adFormat={form.ad_format}
-                      onApplyFix={handleApplyFix}
-                      onApplyAllRewrite={handleApplyAllRewrite}
-                      onApplyChange={handleApplyChange}
-                      onRetest={handleRetest}
-                      canRetest={Boolean(result.run_id)}
-                      includeStressTests={includeStressTests}
-                      onIncludeStressTestsChange={setIncludeStressTests}
-                      isRetesting={isRetesting}
-                    />
-                  </section>
-                )}
+                  {effectiveTab === "compare" && retestDelta && (
+                    <div className="tab-panel-stack">
+                      <section className="report__section">
+                        <h2>Before / After Re-test Delta</h2>
+                        <DeltaPanel delta={retestDelta} />
+                      </section>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>

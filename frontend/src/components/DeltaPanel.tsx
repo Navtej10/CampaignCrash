@@ -17,13 +17,21 @@ export default function DeltaPanel({ delta }: { delta: RetestDelta }) {
     included_persona_kinds?.some((k) => k === "contrast" || k === "off_target")
   );
 
+  const trustBeforeHigh = h.trust_before?.high ?? 0;
+  const trustAfterHigh = h.trust_after?.high ?? 0;
+  const trustBeforeMed = h.trust_before?.medium ?? 0;
+  const trustAfterMed = h.trust_after?.medium ?? 0;
+  const trustBeforeLow = h.trust_before?.low ?? 0;
+  const trustAfterLow = h.trust_after?.low ?? 0;
+
   return (
     <div className="delta-panel">
-      <p className="delta-scope-note" style={{ margin: "0 0 12px", fontSize: "13px", opacity: 0.85 }}>
+      <p className="delta-scope-note">
         {includesStressTests
           ? "Personas included: Audience + Stress tests (Contrast & Off-target)"
           : "Personas included: Audience only (stress tests excluded)"}
       </p>
+
       <div className="delta-headline-row">
         <div className="delta-stat">
           <span className="delta-stat__label">Stop Rate</span>
@@ -41,6 +49,13 @@ export default function DeltaPanel({ delta }: { delta: RetestDelta }) {
             <strong className={deltaClass(h.continue_rate_change)}>
               ({formatPctDelta(h.continue_rate_change)})
             </strong>
+          </span>
+        </div>
+        <div className="delta-stat">
+          <span className="delta-stat__label">Trust (High / Med / Low)</span>
+          <span className="delta-stat__nums delta-stat__nums--compact">
+            {trustBeforeHigh}/{trustBeforeMed}/{trustBeforeLow} →{" "}
+            {trustAfterHigh}/{trustAfterMed}/{trustAfterLow}
           </span>
         </div>
       </div>

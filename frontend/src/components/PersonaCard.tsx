@@ -1,9 +1,9 @@
-import { useState } from "react";
-import type { Persona, PersonaReaction, ReactionFlag } from "../types";
+import type { Persona, PersonaReaction } from "../types";
 
 interface Props {
   reaction: PersonaReaction;
   persona?: Persona;
+  onSelect: (triggerEl: HTMLButtonElement) => void;
 }
 
 const KIND_LABELS: Record<string, string> = {
@@ -12,152 +12,102 @@ const KIND_LABELS: Record<string, string> = {
   off_target: "Off-target",
 };
 
-export default function PersonaCard({ reaction, persona }: Props) {
-  const [expanded, setExpanded] = useState(true);
+function toPct(val: number | null | undefined, fallback: number): number {
+  if (val === null || val === undefined || Number.isNaN(val)) return fallback;
+  if (val <= 10) return Math.max(0, Math.min(100, Math.round((val / 10) * 100)));
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function getFirstSentence(text: string): string {
+  const clean = text.trim().replace(/\s+/g, " ");
+  const match = clean.match(/^[^.!?]+[.!?]/);
+  return match ? match[0] : clean;
+}
+
+export default function PersonaCard({ reaction, persona, onSelect }: Props) {
   const kind = reaction.kind || persona?.kind;
   const displayName = persona?.name || reaction.persona_name;
-  const firstLine = reaction.reaction.split(/\r?\n/)[0] || reaction.reaction;
-  const flagItems: ReactionFlag[] =
-    reaction.flag_details && reaction.flag_details.length > 0
-      ? reaction.flag_details
-      : reaction.flags.map((f): ReactionFlag => ({ issue: f, evidence: "", unverified: false }));
+  const firstSentence = getFirstSentence(reaction.reaction);
+
+  const stopPct = toPct(reaction.stop_likelihood, reaction.would_stop ? 85 : 20);
+  const contPct = toPct(reaction.continue_likelihood, reaction.would_continue ? 85 : 20);
+  const trustFallback =
+    reaction.trust_level === "high" ? 85 : reaction.trust_level === "medium" ? 55 : 25;
+  const trustPct = toPct(reaction.trust_score, trustFallback);
+
+  const statusLine =
+    kind === "off_target"
+      ? reaction.would_continue
+        ? "Off-target persona engaged"
+        : "Correctly filtered out"
+      : `${reaction.would_stop ? "Stops" : "Scrolls past"} · ${
+          reaction.would_continue ? "Continues" : "Bounces"
+        } · ${reaction.trust_level} trust`;
 
   return (
-    <div className={`persona-card ${expanded ? "" : "persona-card--collapsed"}`}>
-      <button
-        type="button"
-        className="persona-card__head"
-        onClick={() => setExpanded((prev) => !prev)}
-        aria-expanded={expanded}
-      >
-        <div className="persona-card__title-group">
-          <span className="persona-card__chevron" aria-hidden="true">
-            {expanded ? "▾" : "▸"}
-          </span>
-          <span className="persona-card__name">{displayName}</span>
+    <button
+      type="button"
+      className="persona-compact-card"
+      onClick={(e) => onSelect(e.currentTarget)}
+      aria-label={`View details for ${displayName}`}
+    >
+      <div className="persona-compact-card__top">
+        <div className="persona-compact-card__identity">
+          <span className="persona-compact-card__name">{displayName}</span>
           {persona?.age_band && (
             <span className="persona-card__age-band">{persona.age_band}</span>
           )}
-          {persona?.region_note && (
-            <span className="persona-card__region-note">{persona.region_note}</span>
-          )}
-          {kind && (
-            <span className={`persona-card__kind persona-card__kind--${kind}`}>
-              {KIND_LABELS[kind] ?? kind}
-            </span>
-          )}
-          {kind === "off_target" && (
-            <span
-              className={`off-target-status ${
-                reaction.would_continue ? "off-target-status--warn" : "off-target-status--good"
+        </div>
+        {kind && (
+          <span className={`persona-card__kind persona-card__kind--${kind}`}>
+            {KIND_LABELS[kind] ?? kind}
+          </span>
+        )}
+      </div>
+
+      <p className="persona-compact-card__status">{statusLine}</p>
+
+      <div className="persona-mini-bars" aria-label="Persona scores">
+        <div className="persona-mini-bar">
+          <span className="persona-mini-bar__label">Stop</span>
+          <div className="persona-mini-bar__track">
+            <div
+              className={`persona-mini-bar__fill ${
+                reaction.would_stop ? "persona-mini-bar__fill--good" : "persona-mini-bar__fill--bad"
               }`}
-            >
-              {reaction.would_continue ? "Off-target persona engaged" : "Correctly filtered out"}
-            </span>
-          )}
+              style={{ width: `${stopPct}%` }}
+            />
+          </div>
         </div>
-        <div className="persona-card__badges">
-          <span
-            className={`persona-card__continue persona-card__continue--${
-              reaction.would_stop ? "yes" : "no"
-            }`}
-          >
-            {reaction.would_stop ? "Stops scroll" : "Scrolls past"}
-          </span>
-          <span
-            className={`persona-card__continue persona-card__continue--${
-              reaction.would_continue ? "yes" : "no"
-            }`}
-          >
-            {reaction.would_continue ? "Would continue" : "Would bounce"}
-          </span>
-          <span className={`persona-card__trust persona-card__trust--${reaction.trust_level}`}>
-            Trust: {reaction.trust_level}
-          </span>
+        <div className="persona-mini-bar">
+          <span className="persona-mini-bar__label">Cont</span>
+          <div className="persona-mini-bar__track">
+            <div
+              className={`persona-mini-bar__fill ${
+                reaction.would_continue ? "persona-mini-bar__fill--good" : "persona-mini-bar__fill--bad"
+              }`}
+              style={{ width: `${contPct}%` }}
+            />
+          </div>
         </div>
-      </button>
-
-      {!expanded && (
-        <p className="persona-card__preview">{firstLine}</p>
-      )}
-
-      {expanded && (
-        <div className="persona-card__body">
-          {persona?.situation && (
-            <p className="persona-card__context">
-              {persona.age ? `${persona.age} · ` : ""}
-              {persona.situation}
-              {persona.device ? ` · ${persona.device}` : ""}
-            </p>
-          )}
-
-          {reaction.stop_likelihood !== undefined && reaction.stop_likelihood !== null && (
-            <p className="persona-card__graded">
-              Stop {reaction.stop_likelihood} · Continue {reaction.continue_likelihood ?? "–"} · Trust {reaction.trust_score ?? "–"}
-              {reaction.objective_fit !== undefined && reaction.objective_fit !== null ? ` · Fit ${reaction.objective_fit}` : ""}
-              {reaction.clarity_score !== undefined && reaction.clarity_score !== null ? ` · Clarity ${reaction.clarity_score}` : ""}
-            </p>
-          )}
-
-          {reaction.would_open !== undefined && reaction.would_open !== null && (
-            <p className="persona-card__first-read">
-              <span>Would Open Email:</span> {reaction.would_open ? "Yes" : "No"}
-            </p>
-          )}
-
-          {reaction.search_competitor_note && (
-            <p className="persona-card__first-read">
-              <span>Competitor Comparison:</span> {reaction.search_competitor_note}
-            </p>
-          )}
-
-          <p className="persona-card__first-read">
-            <span>Understood offer as:</span> {reaction.first_read}
-          </p>
-
-          <blockquote className="persona-card__quote">{reaction.reaction}</blockquote>
-
-          {flagItems.length > 0 && (
-            <ul className="persona-card__flags">
-              {flagItems.map((item, idx) => {
-                const flag = item.issue;
-                const lowerFlag = flag.toLowerCase();
-                const isPlatformNote = lowerFlag.includes("platform note") || lowerFlag.includes("scroll") || lowerFlag.includes("illegible");
-                const isVideoHook = lowerFlag.includes("3-second hook assessment") || lowerFlag.includes("hook assessment");
-                const isVideoMuted = lowerFlag.includes("muted viewing assessment") || lowerFlag.includes("muted");
-
-                const cleanFlag = flag.replace(/^Platform Note:\s*/i, "");
-                const isMissing = item.issue_type === "missing_element";
-                const displayFlag =
-                  isMissing && !/^missing:/i.test(cleanFlag)
-                    ? `Missing: ${cleanFlag.replace(/^missing\s+/i, "")}`
-                    : cleanFlag;
-
-                return (
-                  <li key={`${flag}-${idx}`}>
-                    {isPlatformNote && (
-                      <span style={{ backgroundColor: "#e2e8f0", color: "#475569", padding: "2px 6px", borderRadius: "4px", fontSize: "0.85em", marginRight: "6px", fontWeight: 500 }}>📱 Platform</span>
-                    )}
-                    {isVideoHook && (
-                      <span style={{ backgroundColor: "#fef08a", color: "#854d0e", padding: "2px 6px", borderRadius: "4px", fontSize: "0.85em", marginRight: "6px", fontWeight: 500 }}>⏱️ First 3 Seconds</span>
-                    )}
-                    {isVideoMuted && (
-                      <span style={{ backgroundColor: "#d9f99d", color: "#3f6212", padding: "2px 6px", borderRadius: "4px", fontSize: "0.85em", marginRight: "6px", fontWeight: 500 }}>🔇 Muted Viewing</span>
-                    )}
-                    <span>{displayFlag}</span>
-                    {!isMissing && item.unverified && (
-                      <span className="flag-unverified">unverified</span>
-                    )}
-                    {!isMissing && item.evidence && (
-                      <span className="flag-evidence">“{item.evidence}”</span>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-          )}
+        <div className="persona-mini-bar">
+          <span className="persona-mini-bar__label">Trust</span>
+          <div className="persona-mini-bar__track">
+            <div
+              className={`persona-mini-bar__fill ${
+                reaction.trust_level === "high"
+                  ? "persona-mini-bar__fill--good"
+                  : reaction.trust_level === "medium"
+                    ? "persona-mini-bar__fill--mid"
+                    : "persona-mini-bar__fill--bad"
+              }`}
+              style={{ width: `${trustPct}%` }}
+            />
+          </div>
         </div>
-      )}
-    </div>
+      </div>
+
+      <p className="persona-compact-card__quote">“{firstSentence}”</p>
+    </button>
   );
 }

@@ -24,14 +24,22 @@ campaigncrash/
 cd backend
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # add ANTHROPIC_API_KEY, or leave blank to use mock mode
+cp .env.example .env   # configure GROQ_API_KEY or GEMINI_API_KEY, or leave blank for mock mode
 uvicorn app.main:app --reload --port 8000
 ```
 
-Without an API key set, the engine runs in **mock mode**: it returns
-realistic-looking canned personas and scores so you can build and demo the
-frontend before wiring up a real model. Flip it on for real by setting
-`ANTHROPIC_API_KEY` in `.env`.
+> **Billing safety:** When using `LLM_PROVIDER=gemini` with `GEMINI_API_KEY`, **never enable billing on that key's Google Cloud project**. The backend enforces a strict Gemma model allowlist (`gemma-4-31b-it`, `gemma-4-26b-a4b-it`, etc. unless `ALLOW_NON_GEMMA=1`) and a free-tier rate governor (`GEMINI_RPM`, `GEMINI_TPM`, `GEMINI_RPD`).
+
+Without an API key set for the active `LLM_PROVIDER` (or with `MOCK_MODE=1`), the engine runs in **mock mode**: it makes zero API calls and returns realistic canned personas, creative readings, and scores.
+
+### Environment variables
+
+- `LLM_PROVIDER`: `groq` (default) or `gemini`
+- `LLM_FALLBACK`: `none` (default) or `groq` (routes to Groq on Gemini daily quota exhaustion)
+- `GEMINI_API_KEY`, `GEMMA_MODEL` (default `gemma-4-31b-it`), `ALLOW_NON_GEMMA` (`0`), `GEMINI_TIMEOUT_SECONDS` (`60`)
+- `GEMINI_RPM` (`10`), `GEMINI_TPM` (`10000`), `GEMINI_RPD` (`800`), `GEMINI_MAX_CONCURRENCY` (`2`), `GEMINI_MAX_WAIT_SECONDS` (`90`), `GEMINI_MAX_CALLS_PER_RUN` (`40`), `GEMINI_IMAGE_TOKEN_ESTIMATE` (`1200`), `USAGE_DB_PATH` (`./data/usage.db`)
+- `MAX_RUNS_PER_IP_HOUR` (`3`), `MAX_RUNS_PER_IP_DAY` (`10`)
+- `GROQ_API_KEY`, `CAMPAIGNCRASH_MODEL`, `DEV_LIGHT_MODE`, `MOCK_MODE`, `CORS_ORIGINS`
 
 ### Frontend
 

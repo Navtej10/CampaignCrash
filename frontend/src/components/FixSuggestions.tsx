@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AdFormat,
   CampaignInput,
@@ -23,6 +23,7 @@ interface Props {
   includeStressTests?: boolean;
   onIncludeStressTestsChange?: (checked: boolean) => void;
   isRetesting?: boolean;
+  focusedChangelogIndex?: number | null;
 }
 
 interface DiffToken {
@@ -132,11 +133,24 @@ export default function FixSuggestions({
   includeStressTests = false,
   onIncludeStressTestsChange,
   isRetesting,
+  focusedChangelogIndex,
 }: Props) {
   const [appliedKeys, setAppliedKeys] = useState<Record<string, string>>({});
   const [appliedAll, setAppliedAll] = useState(false);
   const [appliedEntries, setAppliedEntries] = useState<Record<number, boolean>>({});
   const [expandedWhy, setExpandedWhy] = useState<Record<number, boolean>>({});
+  const changelogRefs = useRef<Record<number, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (focusedChangelogIndex === null || focusedChangelogIndex === undefined) return;
+    setExpandedWhy((prev) => ({ ...prev, [focusedChangelogIndex]: true }));
+    const el = changelogRefs.current[focusedChangelogIndex];
+    if (el) {
+      requestAnimationFrame(() => {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
+  }, [focusedChangelogIndex]);
 
   const snapshotAdText = useMemo(
     () => extractOriginalAdText(originalInput ?? form),
@@ -191,12 +205,12 @@ export default function FixSuggestions({
           );
         })}
         {canRetest && onRetest && (
-          <div className="retest-bar" style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+          <div className="retest-bar retest-bar--prominent">
             <button type="button" className="run-button" onClick={onRetest} disabled={isRetesting}>
               {isRetesting ? "Re-testing with same personas…" : "Re-test revised campaign"}
             </button>
             {onIncludeStressTestsChange && (
-              <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px", cursor: "pointer" }}>
+              <label className="retest-stress-toggle">
                 <input
                   type="checkbox"
                   checked={includeStressTests}
@@ -231,10 +245,18 @@ export default function FixSuggestions({
           <span className="top-changes-row__label">Top changes</span>
           <div className="top-changes-row__chips">
             {topChanges.map((entry, idx) => (
-              <span key={idx} className="top-change-chip">
+              <button
+                key={idx}
+                type="button"
+                className="top-change-chip top-change-chip--link"
+                onClick={() => {
+                  setExpandedWhy((prev) => ({ ...prev, [idx]: true }));
+                  changelogRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "center" });
+                }}
+              >
                 <span>{issueLabelById[entry.issue_id] || entry.location}</span>
                 <span className={`effort-tag effort-tag--${entry.effort}`}>{entry.effort}</span>
-              </span>
+              </button>
             ))}
           </div>
         </div>
@@ -331,9 +353,16 @@ export default function FixSuggestions({
           const matchCount = isDirection ? 0 : countOccurrences(combinedFormText, entry.before);
           const canApplySingle = !isDirection && matchCount === 1 && Boolean(onApplyChange);
           const isExpanded = Boolean(expandedWhy[idx]);
+          const isFocused = focusedChangelogIndex === idx;
 
           return (
-            <div key={idx} className="changelog-item">
+            <div
+              key={idx}
+              ref={(el) => {
+                changelogRefs.current[idx] = el;
+              }}
+              className={`changelog-item ${isFocused ? "changelog-item--focused" : ""}`}
+            >
               <div className="changelog-item__main">
                 <div className="changelog-item__meta">
                   <span className="fix-card__target">{entry.location}</span>
@@ -360,6 +389,7 @@ export default function FixSuggestions({
                   type="button"
                   className="changelog-item__why-btn"
                   onClick={() => setExpandedWhy((prev) => ({ ...prev, [idx]: !prev[idx] }))}
+                  aria-expanded={isExpanded}
                 >
                   {isExpanded ? "Hide why" : "Why"}
                 </button>
@@ -402,13 +432,24 @@ export default function FixSuggestions({
         })}
       </div>
 
+      {rewrite.needs_real_data.length > 0 && (
+        <div className="not-fixed-card">
+          <h3 className="not-fixed-card__title">Not fully fixed — needs your real data</h3>
+          <ul className="not-fixed-card__list">
+            {rewrite.needs_real_data.map((item, idx) => (
+              <li key={idx}>{item}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {canRetest && onRetest && (
-        <div className="retest-bar" style={{ display: "flex", alignItems: "center", gap: "12px", flexWrap: "wrap" }}>
+        <div className="retest-bar retest-bar--prominent">
           <button type="button" className="run-button" onClick={onRetest} disabled={isRetesting}>
             {isRetesting ? "Re-testing with same personas…" : "Re-test revised campaign"}
           </button>
           {onIncludeStressTestsChange && (
-            <label style={{ display: "inline-flex", alignItems: "center", gap: "6px", fontSize: "13px", cursor: "pointer" }}>
+            <label className="retest-stress-toggle">
               <input
                 type="checkbox"
                 checked={includeStressTests}

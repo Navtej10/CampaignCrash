@@ -2,7 +2,6 @@ import asyncio
 import contextvars
 import json
 import logging
-import math
 import re
 import threading
 import time
@@ -14,13 +13,14 @@ from pydantic import BaseModel, Field
 
 from app import prompts
 from app.config import (
-    CAMPAIGNCRASH_MODEL,
     DEBUG_USAGE,
     DEV_LIGHT_MODE,
     FORMAT_CONSTRAINTS,
-    GROQ_API_KEY,
+    GEMINI_MAX_CONCURRENCY,
+    LLM_PROVIDER,
     MOCK_MODE,
 )
+from app.llm import LLMResponse, RateLimitExceeded, get_governor, get_llm_client
 from app.models import (
     AdVsLandingConflict,
     AgeGroupBreakdown,
@@ -34,6 +34,7 @@ from app.models import (
     ClusterChange,
     ConfusionCluster,
     CrashTestResult,
+    CreativeReading,
     DiagnosedIssue,
     DimensionScore,
     DisagreementPoint,
@@ -60,13 +61,15 @@ from app.personas import (
     ensure_unique_persona_identities,
     infer_primary_region,
 )
+from app.vision import (
+    collect_campaign_images,
+    derive_brief_signals_from_reading,
+    effective_reading_full_text,
+    format_visual_notes,
+    understand_creative,
+)
 
 logger = logging.getLogger(__name__)
-
-if not MOCK_MODE:
-    import groq
-
-    _client = groq.Groq(api_key=GROQ_API_KEY)
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +94,7 @@ def save_run(
     result: CrashTestResult | None = None,
     reactions: list[PersonaReaction] | None = None,
     brief: CampaignBrief | None = None,
+    creative_reading: CreativeReading | None = None,
 ) -> None:
     _prune_run_store()
     _RUN_STORE[run_id] = {
@@ -99,6 +103,7 @@ def save_run(
         "result": result,
         "reactions": reactions if reactions is not None else (result.reactions if result else []),
         "brief": brief if brief is not None else (result.brief if result else None),
+        "creative_reading": creative_reading if creative_reading is not None else (result.creative_reading if result else None),
         "created_at": time.time(),
     }
 
@@ -136,7 +141,10 @@ class ReactionFlagInput(BaseModel):
     issue_type: Literal["quoted", "missing_element"] = Field(
         default="quoted", description="quoted | missing_element"
     )
-    evidence: str = Field(default="", description="Exact quote (max 15 words) from ad/landing page, or '' if missing_element")
+    evidence_type: Literal["text", "visual"] = Field(
+        default="text", description="text | visual"
+    )
+    evidence: str = Field(default="", description="Exact quote (max 15 words) or visual legibility/hierarchy id")
 
 
 class ReactionResult(BaseModel):
@@ -197,41 +205,6 @@ class RateLimitExceeded(Exception):
         self.message = message
 
 
-_TRY_AGAIN_RE = re.compile(
-    r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s|(\d+)ms)?",
-    re.IGNORECASE,
-)
-
-
-def _parse_retry_after_seconds(exc: Exception) -> int | None:
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None) if response is not None else None
-    if headers:
-        raw_header = headers.get("retry-after")
-        if raw_header is not None:
-            try:
-                return max(1, int(math.ceil(float(raw_header))))
-            except (TypeError, ValueError):
-                pass
-
-    match = _TRY_AGAIN_RE.search(str(exc))
-    if not match:
-        return None
-    hours, minutes, seconds, millis = match.groups()
-    if not any((hours, minutes, seconds, millis)):
-        return None
-    total = 0.0
-    if hours:
-        total += int(hours) * 3600
-    if minutes:
-        total += int(minutes) * 60
-    if seconds:
-        total += float(seconds)
-    if millis:
-        total += int(millis) / 1000.0
-    return max(1, int(math.ceil(total)))
-
-
 _USAGE_TRACKER: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
     "usage_tracker", default=None
 )
@@ -244,34 +217,26 @@ _RUN_TOKEN_HISTORY: list[int] = []
 def _new_usage_tracker() -> dict[str, Any]:
     return {
         "stages": {},
+        "calls_by_stage": {},
         "total": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
     }
 
 
-def _record_usage_and_headers(resp: Any) -> None:
+def _record_usage_and_headers(resp: LLMResponse) -> None:
     global _LAST_REMAINING_DAILY_TOKENS
-    raw_resp = getattr(resp, "_response", None)
-    headers = getattr(resp, "headers", None) or (getattr(raw_resp, "headers", None) if raw_resp else None)
-    if headers:
-        rem = headers.get("x-ratelimit-remaining-tokens")
-        if rem is not None:
-            try:
-                _LAST_REMAINING_DAILY_TOKENS = int(rem)
-            except (TypeError, ValueError):
-                pass
+    if resp.remaining_daily_tokens is not None:
+        _LAST_REMAINING_DAILY_TOKENS = resp.remaining_daily_tokens
 
-    usage = getattr(resp, "usage", None)
-    if usage is None:
-        return
-    prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
-    completion = int(getattr(usage, "completion_tokens", 0) or 0)
-    total = int(getattr(usage, "total_tokens", 0) or (prompt + completion))
+    prompt = resp.usage.prompt_tokens
+    completion = resp.usage.completion_tokens
+    total = resp.usage.total_tokens
 
     tracker = _USAGE_TRACKER.get()
     if tracker is None:
         return
     stage = _USAGE_STAGE.get()
     with _USAGE_LOCK:
+        tracker["calls_by_stage"][stage] = tracker["calls_by_stage"].get(stage, 0) + 1
         stage_bucket = tracker["stages"].setdefault(
             stage, {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         )
@@ -288,11 +253,19 @@ def _finalize_run_usage(run_id: str, tracker: dict[str, Any]) -> dict[str, Any]:
     if total_tokens > 0:
         with _USAGE_LOCK:
             _RUN_TOKEN_HISTORY.append(total_tokens)
+    remaining_daily: Any = "n/a"
+    if LLM_PROVIDER == "gemini" and not MOCK_MODE:
+        remaining_daily = get_governor().health().get("remaining_requests_today", "n/a")
+    elif _LAST_REMAINING_DAILY_TOKENS is not None:
+        remaining_daily = _LAST_REMAINING_DAILY_TOKENS
+
     logger.info(
-        "Run %s token usage: stages=%s total=%s",
+        "Run %s summary: calls_by_stage=%s input_tokens=%d output_tokens=%d remaining_daily_budget=%s",
         run_id,
-        json.dumps(tracker["stages"]),
-        json.dumps(tracker["total"]),
+        json.dumps(tracker.get("calls_by_stage", {})),
+        tracker["total"]["prompt_tokens"],
+        tracker["total"]["completion_tokens"],
+        remaining_daily,
     )
     return tracker
 
@@ -309,126 +282,63 @@ def _get_preflight_warning() -> str | None:
     return None
 
 
-def _create_with_retry(kwargs: dict, max_attempts: int = 4):
-    for attempt in range(max_attempts):
-        try:
-            resp = _client.chat.completions.create(**kwargs)
-            _record_usage_and_headers(resp)
-            return resp
-        except groq.RateLimitError as e:
-            msg = str(e)
-            retry_after_seconds = _parse_retry_after_seconds(e)
-            is_daily = "tokens per day" in msg.lower() or (
-                retry_after_seconds is not None and retry_after_seconds > 60
-            )
-            if is_daily:
-                raise RateLimitExceeded(
-                    kind="daily",
-                    retry_after_seconds=retry_after_seconds,
-                    message=msg,
-                ) from e
-            if attempt == max_attempts - 1:
-                raise RateLimitExceeded(
-                    kind="minute",
-                    retry_after_seconds=retry_after_seconds,
-                    message=msg,
-                ) from e
-            time.sleep(float(retry_after_seconds) if retry_after_seconds else 5 * 2**attempt)
-        except groq.BadRequestError as e:
-            if "tool_use_failed" not in str(e) or attempt == max_attempts - 1:
-                raise
-            time.sleep(1.0)
+def _estimate_run_calls(campaign: CampaignInput) -> int:
+    has_images = bool(collect_campaign_images(campaign)) and campaign.creative_reading is None
+    vision_calls = 1 if has_images else 0
+    brief_calls = 1
+    persona_gen_calls = 2 if DEV_LIGHT_MODE else 4
+    reaction_calls = len(campaign.persona_ids) if campaign.persona_ids else (4 if DEV_LIGHT_MODE else 10)
+    analysis_calls = 4  # clustering, strengths, scoring, fixes
+    return vision_calls + brief_calls + persona_gen_calls + reaction_calls + analysis_calls
 
 
-def _to_groq_user_content(user: Any) -> Any:
-    if not isinstance(user, list):
-        return user
-    groq_user_content = []
-    for item in user:
-        if item["type"] == "text":
-            groq_user_content.append({"type": "text", "text": item["text"]})
-        elif item["type"] == "image":
-            mime_type = item["source"]["media_type"]
-            base64_data = item["source"]["data"]
-            groq_user_content.append({
-                "type": "image_url",
-                "image_url": {"url": f"data:{mime_type};base64,{base64_data}"},
-            })
-    return groq_user_content
+def _preflight_check(campaign: CampaignInput) -> None:
+    if MOCK_MODE or LLM_PROVIDER != "gemini":
+        return
+    estimated_calls = _estimate_run_calls(campaign)
+    get_governor().preflight_check(estimated_calls)
 
 
-def _call_json_fallback(sys_prompt: str, user: Any, schema: dict, max_tokens: int) -> dict:
-    system = (
-        sys_prompt
-        + "\n\nReturn ONLY one JSON object matching this schema. No prose, no markdown fences:\n"
-        + json.dumps(schema)
-    )
-    kwargs: dict[str, Any] = {
-        "model": CAMPAIGNCRASH_MODEL,
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": _to_groq_user_content(user)},
-        ],
-        "response_format": {"type": "json_object"},
-        "max_tokens": min(max_tokens, 700),
-        "temperature": 0.2,
-    }
-    if "qwen3" in CAMPAIGNCRASH_MODEL.lower():
-        kwargs["reasoning_effort"] = "none"
-
-    resp = _create_with_retry(kwargs)
-    choice = resp.choices[0]
-    if choice.finish_reason == "length":
-        raise RuntimeError("Model output was cut off. Reduce output size or raise max_tokens.")
-    return json.loads(choice.message.content)
+_TOOL_SCHEMA_MODELS: dict[str, type[BaseModel]] = {
+    "brief_result": BriefLLMResult,
+    "generated_audience_batch_result": GeneratedAudienceBatchResult,
+    "generated_off_target_result": GeneratedOffTargetResult,
+    "reaction_result": ReactionResult,
+    "clustering_result": ClusteringResult,
+    "strengths_result": StrengthsResult,
+    "scoring_result": ScoringResult,
+    "rewrite_result": RewriteLLMResult,
+    "cluster_match_result": ClusterMatchResult,
+}
 
 
 def _call_tool(
     system: str,
     user: Any,
-    schema: dict,
+    schema: dict | type[BaseModel],
     tool_name: str,
-    max_tokens: int = 700,
-    temperature: float | None = 0.3,
+    max_tokens: int = 1024,
+    temperature: float | None = 0.2,
 ) -> dict:
-    user_msg = _to_groq_user_content(user)
-
-    kwargs: dict[str, Any] = {
-        "model": CAMPAIGNCRASH_MODEL,
-        "max_tokens": min(max_tokens, 700),
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user_msg},
-        ],
-        "tools": [{
-            "type": "function",
-            "function": {
-                "name": tool_name,
-                "description": f"Output for {tool_name}",
-                "parameters": schema,
-            },
-        }],
-        "tool_choice": {"type": "function", "function": {"name": tool_name}},
-    }
-    if temperature is not None:
-        kwargs["temperature"] = temperature
-    if "qwen3" in CAMPAIGNCRASH_MODEL.lower():
-        kwargs["reasoning_effort"] = "none"
-
-    try:
-        response = _create_with_retry(kwargs)
-    except groq.BadRequestError as e:
-        if "tool_use_failed" in str(e):
-            return _call_json_fallback(system, user, schema, kwargs.get("max_tokens", 700))
-        raise
-
-    tool_calls = response.choices[0].message.tool_calls
-    if tool_calls:
-        for tool_call in tool_calls:
-            if tool_call.function.name == tool_name:
-                return json.loads(tool_call.function.arguments)
-
-    raise RuntimeError(f"Model failed to return tool use for {tool_name}")
+    client = get_llm_client()
+    if client is None:
+        raise RuntimeError("LLM client unavailable in MOCK_MODE.")
+    schema_model = schema if (isinstance(schema, type) and issubclass(schema, BaseModel)) else _TOOL_SCHEMA_MODELS.get(tool_name)
+    if schema_model is None:
+        raise ValueError(f"No Pydantic schema model registered for tool '{tool_name}'.")
+    user_text = user if isinstance(user, str) else json.dumps(user)
+    stage = _USAGE_STAGE.get()
+    resp = client.generate_json(
+        system=system,
+        user=user_text,
+        schema_model=schema_model,
+        images=None,
+        stage=stage,
+        max_output_tokens=max_tokens,
+        temperature=temperature,
+    )
+    _record_usage_and_headers(resp)
+    return resp.data
 
 
 # ---------------------------------------------------------------------------
@@ -455,7 +365,11 @@ _CTA_PHRASE_RE = re.compile(
 )
 
 
-def _extract_ad_text_only(campaign: CampaignInput) -> str:
+def _extract_ad_text_only(
+    campaign: CampaignInput,
+    creative_reading: CreativeReading | None = None,
+) -> str:
+    reading = creative_reading or campaign.creative_reading
     parts: list[str] = []
 
     def _collect(val: Any) -> None:
@@ -467,17 +381,23 @@ def _extract_ad_text_only(campaign: CampaignInput) -> str:
                 _collect(item)
         elif isinstance(val, dict):
             for k, v in val.items():
-                if k in ("image", "images", "image_media_type"):
+                if k in ("image", "images", "image_media_type", "image_media_types", "frames", "upload_id"):
                     continue
                 _collect(v)
 
     _collect(campaign.advertisement_content)
+    reading_text = effective_reading_full_text(reading)
+    if reading_text:
+        parts.append(reading_text)
     return " ".join(parts)
 
 
-def compute_format_constraints(campaign: CampaignInput) -> FormatConstraints:
+def compute_format_constraints(
+    campaign: CampaignInput,
+    creative_reading: CreativeReading | None = None,
+) -> FormatConstraints:
     """Compute word/char counts and look up static format limits."""
-    ad_text = _extract_ad_text_only(campaign)
+    ad_text = _extract_ad_text_only(campaign, creative_reading=creative_reading)
     words = ad_text.split()
     return FormatConstraints(
         format=campaign.ad_format,
@@ -508,17 +428,38 @@ def _trim_words(text: str, max_words: int) -> str:
     return " ".join(words[:max_words]) if len(words) > max_words else " ".join(words)
 
 
-def build_brief(campaign: CampaignInput) -> CampaignBrief:
+def build_brief(
+    campaign: CampaignInput,
+    creative_reading: CreativeReading | None = None,
+) -> CampaignBrief:
     """Stage 0: Extract a structured CampaignBrief before persona generation."""
-    ad_text = _extract_ad_text_only(campaign)
-    full_text = _extract_campaign_text(campaign)
-    format_constraints = compute_format_constraints(campaign)
+    reading = creative_reading or campaign.creative_reading
+    ad_text = _extract_ad_text_only(campaign, creative_reading=reading)
+    full_text = _extract_campaign_text(campaign, creative_reading=reading)
+    format_constraints = compute_format_constraints(campaign, creative_reading=reading)
     cta_present_code, cta_text_code = _detect_cta_in_code(campaign, full_text)
+    reading_signals = derive_brief_signals_from_reading(reading) if reading else None
+    if reading_signals:
+        if reading_signals["cta_present"]:
+            cta_present_code = True
+        if not cta_text_code and reading_signals["cta_text"]:
+            cta_text_code = reading_signals["cta_text"]
     has_num_or_curr = _has_numbers_or_currency(full_text)
     implied_region, _ = infer_primary_region(full_text, campaign.target_audience)
 
     if MOCK_MODE:
-        return _mock_brief(campaign, format_constraints, cta_present_code, cta_text_code, implied_region)
+        brief = _mock_brief(campaign, format_constraints, cta_present_code, cta_text_code, implied_region)
+        if reading_signals:
+            present_set = list(brief.present_elements)
+            for el in reading_signals["present_elements"]:
+                if el not in present_set:
+                    present_set.append(el)
+            missing_set = [el for el in brief.missing_elements if el not in present_set]
+            for buried_el in reading_signals["buried_elements"]:
+                if buried_el not in missing_set:
+                    missing_set.append(buried_el)
+            brief = brief.model_copy(update={"present_elements": present_set, "missing_elements": missing_set})
+        return brief
 
     lp_text = (campaign.landing_page or "").strip()
     lp_section = f"--- LANDING PAGE ---\n{lp_text}" if lp_text else "(No landing page text)"
@@ -529,15 +470,15 @@ def build_brief(campaign: CampaignInput) -> CampaignBrief:
         target_audience=campaign.target_audience or "General audience",
         cta_detected=cta_present_code,
         has_numbers_or_currency=has_num_or_curr,
-        advertisement=_format_ad_content_for_prompt(campaign),
+        advertisement=_format_ad_content_for_prompt(campaign, creative_reading=reading),
         landing_page_section=lp_section,
     )
     data = _call_tool(
         prompts.BRIEF_SYSTEM,
         user,
-        BriefLLMResult.model_json_schema(),
+        BriefLLMResult,
         "brief_result",
-        max_tokens=700,
+        max_tokens=1024,
         temperature=0.1,
     )
 
@@ -585,6 +526,10 @@ def build_brief(campaign: CampaignInput) -> CampaignBrief:
     for el in data.get("present_elements") or []:
         if el in _BRIEF_VOCAB_SET and el not in present_set:
             present_set.append(el)
+    if reading_signals:
+        for el in reading_signals["present_elements"]:
+            if el not in present_set:
+                present_set.append(el)
     if cta_present and "cta" not in present_set:
         present_set.append("cta")
 
@@ -592,6 +537,12 @@ def build_brief(campaign: CampaignInput) -> CampaignBrief:
     for el in data.get("missing_elements") or []:
         if el in _BRIEF_VOCAB_SET and el not in present_set and el not in missing_set:
             missing_set.append(el)
+    if reading_signals:
+        for buried_el in reading_signals["buried_elements"]:
+            if buried_el in present_set:
+                present_set.remove(buried_el)
+            if buried_el not in missing_set:
+                missing_set.append(buried_el)
 
     return CampaignBrief(
         offer=_trim_words(str(data.get("offer", "")), 25),
@@ -611,8 +562,12 @@ def build_brief(campaign: CampaignInput) -> CampaignBrief:
 # Stage 1: Persona generation
 # ---------------------------------------------------------------------------
 
-def _extract_campaign_text(campaign: CampaignInput) -> str:
-    """Collect all human-readable text from advertisement_content and landing_page."""
+def _extract_campaign_text(
+    campaign: CampaignInput,
+    creative_reading: CreativeReading | None = None,
+) -> str:
+    """Collect all human-readable text from advertisement_content, landing_page, and creative_reading."""
+    reading = creative_reading or campaign.creative_reading
     parts: list[str] = []
 
     def _collect(val: Any) -> None:
@@ -624,11 +579,14 @@ def _extract_campaign_text(campaign: CampaignInput) -> str:
                 _collect(item)
         elif isinstance(val, dict):
             for k, v in val.items():
-                if k in ("image", "images", "image_media_type"):
+                if k in ("image", "images", "image_media_type", "image_media_types", "frames", "upload_id"):
                     continue
                 _collect(v)
 
     _collect(campaign.advertisement_content)
+    reading_text = effective_reading_full_text(reading)
+    if reading_text:
+        parts.append(reading_text)
     if campaign.landing_page:
         parts.append(campaign.landing_page)
     return " ".join(parts)
@@ -804,74 +762,12 @@ def generate_personas(campaign: CampaignInput) -> list[Persona]:
 # Stage 2: Persona reactions
 # ---------------------------------------------------------------------------
 
-def _build_user_message(campaign: CampaignInput, text_prompt: str) -> list[dict] | str:
-    msg = []
-
-    if campaign.ad_format == "single_image":
-        content = campaign.advertisement_content
-        if content.get("image"):
-            msg.append({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": content.get("image_media_type", "image/png"),
-                    "data": content["image"],
-                },
-            })
-    elif campaign.ad_format == "carousel":
-        content = campaign.advertisement_content
-        for img in content.get("images", []):
-            if img:
-                msg.append({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": content.get("image_media_type", "image/png"),
-                        "data": img,
-                    },
-                })
-    elif campaign.ad_format == "video":
-        upload_id = campaign.advertisement_content.get("upload_id")
-        import glob
-        import os
-        import base64
-        from app.video import extract_frames, transcribe_audio, get_video_metadata
-
-        temp_dir = os.path.join(os.getcwd(), "temp_videos")
-        video_files = glob.glob(os.path.join(temp_dir, f"{upload_id}_*")) if upload_id else []
-        if video_files:
-            video_path = video_files[0]
-            frames = extract_frames(video_path, interval_seconds=1.0)
-            transcript = transcribe_audio(video_path)
-            meta = get_video_metadata(video_path)
-
-            for i, frame in enumerate(frames):
-                msg.append({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": "image/jpeg",
-                        "data": base64.b64encode(frame).decode("utf-8"),
-                    },
-                })
-                msg.append({"type": "text", "text": f"Frame at ~{i}s"})
-
-            text_prompt += f"\n\nVideo Metadata: {meta}\nTranscript: {transcript}\nPlatform Context: {campaign.platform}"
-
-    if campaign.landing_page_image:
-        msg.append({
-            "type": "image",
-            "source": {
-                "type": "base64",
-                "media_type": campaign.landing_page_image_media_type,
-                "data": campaign.landing_page_image,
-            },
-        })
-
-    if msg:
-        msg.append({"type": "text", "text": text_prompt})
-        return msg
-
+def _build_user_message(
+    campaign: CampaignInput,
+    text_prompt: str,
+    creative_reading: CreativeReading | None = None,
+) -> str:
+    """Personas react to canonical campaign text + visual notes, NOT raw images."""
     return text_prompt
 
 
@@ -889,25 +785,52 @@ def _get_sys_prompt(ad_format: str) -> str:
     return format_prompts.get(ad_format, prompts.PERSONA_REACTION_SYSTEM)
 
 
-def _format_ad_content_for_prompt(campaign: CampaignInput) -> str:
+def _format_ad_content_for_prompt(
+    campaign: CampaignInput,
+    creative_reading: CreativeReading | None = None,
+) -> str:
+    reading = creative_reading or campaign.creative_reading
+    if reading is not None:
+        full_text = effective_reading_full_text(reading)
+        visual_notes = format_visual_notes(reading)
+        return f"Canonical creative text:\n{full_text or '[No readable text]'}\n\n{visual_notes}"
+
     content_copy = campaign.advertisement_content.copy()
     if "image" in content_copy:
         content_copy["image"] = "[ATTACHED_IMAGE]"
     if "images" in content_copy:
         content_copy["images"] = ["[ATTACHED_IMAGE]"] * len(content_copy["images"])
+    if "frames" in content_copy:
+        content_copy["frames"] = [
+            {"time_seconds": f.get("time_seconds", 0.0), "image": "[VIDEO_FRAME]"}
+            for f in (content_copy.get("frames") or [])
+            if isinstance(f, dict)
+        ]
     return json.dumps(content_copy, indent=2)
 
 
-def _build_reaction_prompt(campaign: CampaignInput, persona: Persona, ad_text: str) -> str:
-    has_lp = bool(campaign.landing_page or campaign.landing_page_image)
+def _build_reaction_prompt(
+    campaign: CampaignInput,
+    persona: Persona,
+    ad_text: str,
+    creative_reading: CreativeReading | None = None,
+) -> str:
+    reading = creative_reading or campaign.creative_reading
+    has_lp_img = bool(campaign.landing_page_image or campaign.landing_page_images)
+    has_lp = bool((campaign.landing_page and campaign.landing_page.strip()) or has_lp_img)
     if has_lp:
-        lp_section = "--- LANDING PAGE ---\n" + (campaign.landing_page or "(See attached image)")
+        if campaign.landing_page and campaign.landing_page.strip():
+            lp_section = "--- LANDING PAGE ---\n" + campaign.landing_page
+        else:
+            lp_section = "--- LANDING PAGE ---\n(Landing page screenshot text & visual notes are included in the creative reading above.)"
         flags_inst = "a short list of specific things that confused you, felt hidden, or didn't match between the ad and the landing page"
     else:
         lp_section = "No landing page was provided — react to the ad on its own; don't assume or invent what happens after a click."
         flags_inst = "a short list of specific things that confused you, felt hidden, or didn't make sense in the ad"
 
     platform_ctx = PLATFORM_CONTEXT.get(campaign.platform, PLATFORM_CONTEXT["other"])
+    if reading and reading.platform_fit_notes:
+        platform_ctx = f"{platform_ctx} Visual platform notes: {'; '.join(reading.platform_fit_notes[:3])}"
     return prompts.PERSONA_REACTION_USER_TEMPLATE.format(
         persona_name=persona.name,
         persona_kind=persona.kind,
@@ -975,14 +898,27 @@ def verify_reaction_flags(
     raw_flags: list[Any],
     campaign: CampaignInput,
     persona_id: str = "",
+    creative_reading: CreativeReading | None = None,
 ) -> tuple[list[str], list[ReactionFlag], int]:
-    """Verify each flag against campaign text:
+    """Verify each flag against campaign text or creative_reading:
     - missing_element: no quote required, kept as verified.
-    - quoted: requires evidence in campaign text AND >=1 shared non-stopword token (len>=4)
-      between issue and evidence; otherwise marked unverified (dropped if other verified flags exist,
-      or kept as single unverified flag).
+    - quoted + evidence_type=='visual': requires evidence to match a legibility_issues id
+      or visual_hierarchy id ('vh_1'..) / element in creative_reading.
+    - quoted + evidence_type=='text': requires evidence in campaign text AND >=1 shared
+      non-stopword token (len>=4) between issue and evidence; otherwise marked unverified.
     """
-    campaign_norm = _normalize_ws(_extract_campaign_text(campaign))
+    reading = creative_reading or campaign.creative_reading
+    campaign_norm = _normalize_ws(_extract_campaign_text(campaign, creative_reading=reading))
+    valid_visual_ids: set[str] = set()
+    if reading:
+        for iss in reading.legibility_issues:
+            if iss.id:
+                valid_visual_ids.add(iss.id.strip().lower())
+        for idx, vh in enumerate(reading.visual_hierarchy):
+            valid_visual_ids.add(f"vh_{idx + 1}")
+            if vh.element:
+                valid_visual_ids.add(vh.element.strip().lower())
+
     verified: list[ReactionFlag] = []
     unverified_candidates: list[ReactionFlag] = []
 
@@ -990,23 +926,57 @@ def verify_reaction_flags(
         if isinstance(item, ReactionFlag):
             issue = item.issue.strip()
             issue_type = item.issue_type
+            evidence_type = item.evidence_type
             evidence = item.evidence.strip()
         elif isinstance(item, dict):
             issue = str(item.get("issue", "")).strip()
             raw_type = str(item.get("issue_type", "quoted")).strip().lower()
             issue_type = "missing_element" if raw_type == "missing_element" else "quoted"
+            raw_ev_type = str(item.get("evidence_type", "text")).strip().lower()
+            evidence_type = "visual" if raw_ev_type == "visual" else "text"
             evidence = str(item.get("evidence", "")).strip()
         else:
             issue = str(item).strip()
             issue_type = "missing_element" if issue.lower().startswith("missing") else "quoted"
+            evidence_type = "text"
             evidence = ""
         if not issue:
             continue
 
         if issue_type == "missing_element":
             verified.append(
-                ReactionFlag(issue=issue, issue_type="missing_element", evidence="", unverified=False)
+                ReactionFlag(
+                    issue=issue,
+                    issue_type="missing_element",
+                    evidence_type=evidence_type,
+                    evidence="",
+                    unverified=False,
+                )
             )
+            continue
+
+        if evidence_type == "visual":
+            ev_lower = evidence.strip().lower()
+            if ev_lower and ev_lower in valid_visual_ids:
+                verified.append(
+                    ReactionFlag(
+                        issue=issue,
+                        issue_type="quoted",
+                        evidence_type="visual",
+                        evidence=evidence,
+                        unverified=False,
+                    )
+                )
+            else:
+                unverified_candidates.append(
+                    ReactionFlag(
+                        issue=issue,
+                        issue_type="quoted",
+                        evidence_type="visual",
+                        evidence=evidence,
+                        unverified=True,
+                    )
+                )
             continue
 
         words = evidence.split()
@@ -1019,11 +989,23 @@ def verify_reaction_flags(
 
         if in_campaign and shared_token:
             verified.append(
-                ReactionFlag(issue=issue, issue_type="quoted", evidence=evidence, unverified=False)
+                ReactionFlag(
+                    issue=issue,
+                    issue_type="quoted",
+                    evidence_type="text",
+                    evidence=evidence,
+                    unverified=False,
+                )
             )
         else:
             unverified_candidates.append(
-                ReactionFlag(issue=issue, issue_type="quoted", evidence=evidence, unverified=True)
+                ReactionFlag(
+                    issue=issue,
+                    issue_type="quoted",
+                    evidence_type="text",
+                    evidence=evidence,
+                    unverified=True,
+                )
             )
 
     dropped_count = 0
@@ -1049,14 +1031,25 @@ def _clamp_0_10(val: Any, default: int = 5) -> int:
         return default
 
 
-def _react_single_persona(campaign: CampaignInput, persona: Persona, sys_prompt: str, ad_text: str) -> PersonaReaction:
-    text_prompt = _build_reaction_prompt(campaign, persona, ad_text)
-    user = _build_user_message(campaign, text_prompt)
-    data = _call_tool(sys_prompt, user, ReactionResult.model_json_schema(), "reaction_result")
+def _react_single_persona(
+    campaign: CampaignInput,
+    persona: Persona,
+    sys_prompt: str,
+    ad_text: str,
+    creative_reading: CreativeReading | None = None,
+) -> PersonaReaction:
+    text_prompt = _build_reaction_prompt(campaign, persona, ad_text, creative_reading=creative_reading)
+    user = _build_user_message(campaign, text_prompt, creative_reading=creative_reading)
+    data = _call_tool(sys_prompt, user, ReactionResult, "reaction_result", max_tokens=1024, temperature=0.3)
     trust = str(data.get("trust_level", "medium")).lower()
     if trust not in ("low", "medium", "high"):
         trust = "medium"
-    flags_str, flag_details, _ = verify_reaction_flags(data.get("flags", []), campaign, persona_id=persona.id)
+    flags_str, flag_details, _ = verify_reaction_flags(
+        data.get("flags", []),
+        campaign,
+        persona_id=persona.id,
+        creative_reading=creative_reading,
+    )
     would_stop = bool(data.get("would_stop", False))
     would_continue = bool(data.get("would_continue", False))
     trust_fallback = {"low": 2, "medium": 5, "high": 8}[trust]
@@ -1081,26 +1074,57 @@ def _react_single_persona(campaign: CampaignInput, persona: Persona, sys_prompt:
     )
 
 
-def generate_reactions(campaign: CampaignInput, personas: list[Persona]) -> list[PersonaReaction]:
+def generate_reactions(
+    campaign: CampaignInput,
+    personas: list[Persona],
+    creative_reading: CreativeReading | None = None,
+) -> list[PersonaReaction]:
     if MOCK_MODE:
         return _mock_reactions(campaign, personas)
 
+    reading = creative_reading or campaign.creative_reading
     sys_prompt = _get_sys_prompt(campaign.ad_format)
-    ad_text = _format_ad_content_for_prompt(campaign)
-    return [_react_single_persona(campaign, p, sys_prompt, ad_text) for p in personas]
+    ad_text = _format_ad_content_for_prompt(campaign, creative_reading=reading)
+    max_workers = max(1, GEMINI_MAX_CONCURRENCY)
+    if max_workers == 1 or len(personas) <= 1:
+        return [_react_single_persona(campaign, p, sys_prompt, ad_text, creative_reading=reading) for p in personas]
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = [
+            pool.submit(contextvars.copy_context().run, _react_single_persona, campaign, p, sys_prompt, ad_text, reading)
+            for p in personas
+        ]
+        return [f.result() for f in futures]
 
 
-async def generate_reactions_stream(campaign: CampaignInput, personas: list[Persona]):
+async def generate_reactions_stream(
+    campaign: CampaignInput,
+    personas: list[Persona],
+    creative_reading: CreativeReading | None = None,
+):
     if MOCK_MODE:
         for r in _mock_reactions(campaign, personas):
             yield r
             await asyncio.sleep(0.25)
         return
 
+    reading = creative_reading or campaign.creative_reading
     sys_prompt = _get_sys_prompt(campaign.ad_format)
-    ad_text = _format_ad_content_for_prompt(campaign)
-    for p in personas:
-        yield await asyncio.to_thread(_react_single_persona, campaign, p, sys_prompt, ad_text)
+    ad_text = _format_ad_content_for_prompt(campaign, creative_reading=reading)
+    sem = asyncio.Semaphore(max(1, GEMINI_MAX_CONCURRENCY))
+
+    async def _run_one(p: Persona) -> PersonaReaction:
+        async with sem:
+            return await asyncio.to_thread(_react_single_persona, campaign, p, sys_prompt, ad_text, reading)
+
+    tasks = [asyncio.create_task(_run_one(p)) for p in personas]
+    try:
+        for fut in asyncio.as_completed(tasks):
+            yield await fut
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
 
 
 # ---------------------------------------------------------------------------
@@ -1487,6 +1511,7 @@ def diagnose_issues(
     clusters: list[ConfusionCluster],
     brief: CampaignBrief | None = None,
     personas: list[Persona] | None = None,
+    creative_reading: CreativeReading | None = None,
 ) -> list[DiagnosedIssue]:
     """Build top-5 ranked issues from clusters and CampaignBrief (no LLM)."""
     audience_ids = {p.id for p in (personas or []) if p.kind == "audience"}
@@ -1575,6 +1600,12 @@ def diagnose_issues(
                     score=2,
                 )
             )
+
+    if creative_reading:
+        signals = derive_brief_signals_from_reading(creative_reading)
+        for cand in signals.get("legibility_candidates", []):
+            if cand.label.lower() not in covered_text:
+                raw_issues.append(cand)
 
     raw_issues.sort(key=lambda i: (i.score, _SEVERITY_WEIGHT.get(i.severity, 1)), reverse=True)
     top5 = raw_issues[:5]
@@ -1701,16 +1732,18 @@ def suggest_fixes(
     brief: CampaignBrief | None = None,
     strengths: list[StrengthPoint] | None = None,
     issues: list[DiagnosedIssue] | None = None,
+    creative_reading: CreativeReading | None = None,
 ) -> tuple[list[FixSuggestion], RewriteResult | None]:
+    reading = creative_reading or campaign.creative_reading
     if issues is None:
-        issues = diagnose_issues(clusters, brief)
+        issues = diagnose_issues(clusters, brief, creative_reading=reading)
     if not issues and not any(c.severity in ("medium", "high") for c in clusters):
         return [], None
 
     mode: Literal["text_rewrite", "direction_notes"] = (
         "direction_notes" if campaign.ad_format in ("single_image", "carousel", "video") else "text_rewrite"
     )
-    original_words = len(_extract_ad_text_only(campaign).split())
+    original_words = len(_extract_ad_text_only(campaign, creative_reading=reading).split())
 
     if MOCK_MODE:
         rewrite = _mock_rewrite(campaign, issues, brief, strengths or [], mode, original_words)
@@ -1730,7 +1763,7 @@ def suggest_fixes(
         )
         return _derive_legacy_fixes(validated, issues), validated
 
-    ad_text = _format_ad_content_for_prompt(campaign)
+    ad_text = _format_ad_content_for_prompt(campaign, creative_reading=reading)
     constraints_json = json.dumps(brief.format_constraints.model_dump() if brief else {"format": campaign.ad_format, "word_count": original_words})
     issues_json = json.dumps([i.model_dump() for i in issues])
     strengths_json = json.dumps([{"element": s.element, "keep_note": s.keep_note} for s in (strengths or [])])
@@ -1815,12 +1848,14 @@ def _run_evaluation_with_personas(
     audience_assumption: str | None = None,
     assumptions: list[str] | None = None,
     brief: CampaignBrief | None = None,
+    creative_reading: CreativeReading | None = None,
 ) -> CrashTestResult:
+    reading = creative_reading or campaign.creative_reading
     if brief is None:
         _USAGE_STAGE.set("brief")
-        brief = build_brief(campaign)
+        brief = build_brief(campaign, creative_reading=reading)
     _USAGE_STAGE.set("reactions")
-    reactions = generate_reactions(campaign, personas)
+    reactions = generate_reactions(campaign, personas, creative_reading=reading)
 
     def _run_clusters() -> tuple[list[ConfusionCluster], list[DisagreementPoint]]:
         _USAGE_STAGE.set("clustering")
@@ -1841,13 +1876,14 @@ def _run_evaluation_with_personas(
     age_group_breakdown = compute_age_group_breakdown(personas, reactions, clusters)
     _USAGE_STAGE.set("scoring")
     scores = score_dimensions(audience_reactions, clusters, campaign.campaign_objective, brief=brief)
-    issues = diagnose_issues(clusters, brief, personas=personas)
+    issues = diagnose_issues(clusters, brief, personas=personas, creative_reading=reading)
     _USAGE_STAGE.set("fixes")
-    fixes, rewrite = suggest_fixes(campaign, clusters, brief=brief, strengths=strengths, issues=issues)
+    fixes, rewrite = suggest_fixes(campaign, clusters, brief=brief, strengths=strengths, issues=issues, creative_reading=reading)
     summary = _build_summary(clusters, reactions, personas)
 
     return CrashTestResult(
         run_id=run_id,
+        creative_reading=reading,
         brief=brief,
         personas=personas,
         reactions=reactions,
@@ -1868,12 +1904,15 @@ def _run_evaluation_with_personas(
 
 
 def run_crash_test(campaign: CampaignInput) -> CrashTestResult:
+    _preflight_check(campaign)
     run_id = str(uuid.uuid4())
     tracker = _new_usage_tracker()
     token = _USAGE_TRACKER.set(tracker)
     try:
+        _USAGE_STAGE.set("understand_creative")
+        creative_reading = understand_creative(campaign)
         _USAGE_STAGE.set("brief")
-        brief = build_brief(campaign)
+        brief = build_brief(campaign, creative_reading=creative_reading)
         _USAGE_STAGE.set("personas")
         personas, audience_assumption, assumptions = generate_personas_with_meta(campaign, brief=brief)
         result = _run_evaluation_with_personas(
@@ -1883,8 +1922,9 @@ def run_crash_test(campaign: CampaignInput) -> CrashTestResult:
             audience_assumption=audience_assumption,
             assumptions=assumptions,
             brief=brief,
+            creative_reading=creative_reading,
         )
-        save_run(run_id, personas, campaign, result, brief=brief)
+        save_run(run_id, personas, campaign, result, brief=brief, creative_reading=creative_reading)
         return result
     finally:
         _finalize_run_usage(run_id, tracker)
@@ -1894,8 +1934,6 @@ def run_crash_test(campaign: CampaignInput) -> CrashTestResult:
 def _format_stage_error(exc: Exception) -> str:
     if isinstance(exc, RateLimitExceeded):
         return exc.message
-    if not MOCK_MODE and isinstance(exc, groq.RateLimitError):
-        return "Rate limit hit. Wait a minute and retry, or switch model."
     return str(exc)
 
 
@@ -1923,6 +1961,7 @@ async def _stream_analysis_stages(
     audience_assumption: str | None = None,
     assumptions: list[str] | None = None,
     brief: CampaignBrief | None = None,
+    creative_reading: CreativeReading | None = None,
     usage_tracker: dict[str, Any] | None = None,
 ):
     tracker = usage_tracker or _new_usage_tracker()
@@ -1989,12 +2028,12 @@ async def _stream_analysis_stages(
     except Exception as exc:
         yield _stage_error_event("scoring", exc)
 
-    issues = diagnose_issues(clusters, brief, personas=personas)
+    issues = diagnose_issues(clusters, brief, personas=personas, creative_reading=creative_reading)
     yield {"type": "issues", "data": {"issues": [i.model_dump() for i in issues]}}
 
     def _run_fixes():
         _USAGE_STAGE.set("fixes")
-        return suggest_fixes(campaign, clusters, brief, strengths, issues)
+        return suggest_fixes(campaign, clusters, brief, strengths, issues, creative_reading=creative_reading)
 
     try:
         fixes, rewrite = await asyncio.to_thread(_run_fixes)
@@ -2011,6 +2050,7 @@ async def _stream_analysis_stages(
     summary = _build_summary(clusters, reactions, personas)
     result = CrashTestResult(
         run_id=run_id,
+        creative_reading=creative_reading,
         brief=brief,
         personas=personas,
         reactions=reactions,
@@ -2028,7 +2068,7 @@ async def _stream_analysis_stages(
         assumptions=assumptions or [],
         light_mode=DEV_LIGHT_MODE,
     )
-    save_run(run_id, personas, campaign, result, reactions=reactions, brief=brief)
+    save_run(run_id, personas, campaign, result, reactions=reactions, brief=brief, creative_reading=creative_reading)
     usage_summary = _finalize_run_usage(run_id, tracker)
     done_data: dict[str, Any] = {"summary": summary, "run_id": run_id}
     if DEBUG_USAGE:
@@ -2037,6 +2077,7 @@ async def _stream_analysis_stages(
 
 
 async def run_crash_test_stream(campaign: CampaignInput):
+    _preflight_check(campaign)
     run_id = str(uuid.uuid4())
     tracker = _new_usage_tracker()
     token = _USAGE_TRACKER.set(tracker)
@@ -2047,10 +2088,23 @@ async def run_crash_test_stream(campaign: CampaignInput):
     yield {"type": "start", "data": start_data}
 
     completed_analysis = False
+    creative_reading: CreativeReading | None = None
     try:
+        def _run_creative():
+            _USAGE_STAGE.set("understand_creative")
+            return understand_creative(campaign)
+
+        try:
+            creative_reading = await asyncio.to_thread(_run_creative)
+        except RateLimitExceeded as exc:
+            yield _stage_error_event("understand_creative", exc)
+            return
+        if creative_reading is not None:
+            yield {"type": "creative_reading", "data": creative_reading.model_dump()}
+
         def _run_brief():
             _USAGE_STAGE.set("brief")
-            return build_brief(campaign)
+            return build_brief(campaign, creative_reading=creative_reading)
 
         try:
             brief = await asyncio.to_thread(_run_brief)
@@ -2076,17 +2130,17 @@ async def run_crash_test_stream(campaign: CampaignInput):
         reactions: list[PersonaReaction] = []
         _USAGE_STAGE.set("reactions")
         try:
-            async for reaction in generate_reactions_stream(campaign, personas):
+            async for reaction in generate_reactions_stream(campaign, personas, creative_reading=creative_reading):
                 reactions.append(reaction)
                 yield {"type": "reaction", "data": reaction.model_dump()}
         except RateLimitExceeded as exc:
             if reactions:
-                save_run(run_id, personas, campaign, result=None, reactions=reactions, brief=brief)
+                save_run(run_id, personas, campaign, result=None, reactions=reactions, brief=brief, creative_reading=creative_reading)
             yield _stage_error_event("reactions", exc)
             return
 
         # Persist reactions immediately so analysis can be retried if any later stage fails.
-        save_run(run_id, personas, campaign, result=None, reactions=reactions, brief=brief)
+        save_run(run_id, personas, campaign, result=None, reactions=reactions, brief=brief, creative_reading=creative_reading)
 
         async for event in _stream_analysis_stages(
             run_id,
@@ -2096,6 +2150,7 @@ async def run_crash_test_stream(campaign: CampaignInput):
             audience_assumption=audience_assumption,
             assumptions=assumptions,
             brief=brief,
+            creative_reading=creative_reading,
             usage_tracker=tracker,
         ):
             yield event
@@ -2119,6 +2174,9 @@ async def retry_analysis_stream(run_id: str):
     brief: CampaignBrief | None = entry.get("brief") or (
         entry["result"].brief if entry.get("result") else None
     )
+    creative_reading: CreativeReading | None = entry.get("creative_reading") or (
+        entry["result"].creative_reading if entry.get("result") else None
+    )
     audience_assumption = entry["result"].audience_assumption if entry.get("result") else None
     assumptions = entry["result"].assumptions if entry.get("result") else []
 
@@ -2133,6 +2191,7 @@ async def retry_analysis_stream(run_id: str):
             audience_assumption=audience_assumption,
             assumptions=assumptions,
             brief=brief,
+            creative_reading=creative_reading,
             usage_tracker=tracker,
         ):
             yield event
@@ -2208,8 +2267,10 @@ def retest_campaign(
     tracker = _new_usage_tracker()
     token = _USAGE_TRACKER.set(tracker)
     try:
+        _USAGE_STAGE.set("understand_creative")
+        after_reading = understand_creative(revised_input)
         _USAGE_STAGE.set("brief")
-        after_brief = build_brief(revised_input)
+        after_brief = build_brief(revised_input, creative_reading=after_reading)
         after_result = _run_evaluation_with_personas(
             revised_input,
             retest_personas,
@@ -2217,6 +2278,7 @@ def retest_campaign(
             audience_assumption=before_result.audience_assumption,
             assumptions=before_result.assumptions,
             brief=after_brief,
+            creative_reading=after_reading,
         )
 
         before_scores_map = {s.dimension: s.score for s in before_result.scores}
@@ -2255,7 +2317,7 @@ def retest_campaign(
             included_persona_kinds=included_kinds,
         )
 
-        save_run(run_id, all_personas, revised_input, after_result, brief=after_brief)
+        save_run(run_id, all_personas, revised_input, after_result, brief=after_brief, creative_reading=after_reading)
         return RetestResult(run_id=run_id, result=after_result, delta=delta)
     finally:
         _finalize_run_usage(run_id, tracker)
