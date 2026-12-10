@@ -251,3 +251,60 @@ def test_phase2_diagnose_and_rewrite_in_mock_mode():
     assert img_rewrite is not None
     assert img_rewrite.mode == "direction_notes"
     assert img_rewrite.revised_ad_copy is None
+
+
+def test_suggest_fixes_retries_on_incomplete_rewrite_and_avoids_empty_shell(monkeypatch):
+    schema = engine.RewriteLLMResult.model_json_schema()
+    assert "changelog" in schema.get("required", [])
+
+    campaign = _sample_campaign(
+        advertisement_content={"text": "Save smarter today with Finley."},
+        landing_page=None,
+    )
+    cluster = ConfusionCluster(
+        label="Missing fee details",
+        description="No pricing shown",
+        raised_by=["a1"],
+        severity="high",
+    )
+
+    monkeypatch.setattr(engine, "MOCK_MODE", False)
+
+    calls = {"count": 0}
+
+    def fake_call_tool(system, user, schema_arg, tool_name, max_tokens=700, temperature=0.3):
+        calls["count"] += 1
+        assert max_tokens == 1600
+        if calls["count"] == 1:
+            return {"revised_ad_copy": None, "changelog": []}
+        return {
+            "revised_ad_copy": "Save smarter today with Finley ([price/mo]).",
+            "changelog": [
+                {
+                    "issue_id": "iss_1",
+                    "location": "Ad body",
+                    "change_type": "add",
+                    "before": "Save smarter today with Finley.",
+                    "after": "Save smarter today with Finley ([price/mo]).",
+                    "why": "Surfaces pricing upfront.",
+                    "expected_effect": "Reduces fee skepticism.",
+                    "effort": "low",
+                }
+            ],
+            "preserved": [],
+            "needs_real_data": ["[price/mo]"],
+        }
+
+    monkeypatch.setattr(engine, "_call_tool", fake_call_tool)
+    fixes, rewrite = engine.suggest_fixes(campaign, [cluster])
+    assert calls["count"] == 2
+    assert rewrite is not None
+    assert rewrite.revised_ad_copy
+    assert len(rewrite.changelog) == 1
+    assert len(fixes) == 1
+
+    # If the model still returns empty after retry, do not emit an empty RewriteResult shell
+    monkeypatch.setattr(engine, "_call_tool", lambda *a, **kw: {"revised_ad_copy": None, "changelog": []})
+    fixes_empty, rewrite_empty = engine.suggest_fixes(campaign, [cluster])
+    assert fixes_empty == []
+    assert rewrite_empty is None

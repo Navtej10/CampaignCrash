@@ -165,10 +165,22 @@ export default function FixSuggestions({
     return computeWordDiff(snapshotAdText, rewrite.revised_ad_copy);
   }, [rewrite, snapshotAdText]);
 
+  const hasRewriteText = Boolean(
+    rewrite && rewrite.mode === "text_rewrite" && rewrite.revised_ad_copy?.trim()
+  );
+  const hasRewriteContent = Boolean(
+    rewrite &&
+      (hasRewriteText ||
+        rewrite.changelog.length > 0 ||
+        rewrite.needs_real_data.length > 0 ||
+        rewrite.warnings.length > 0 ||
+        rewrite.over_budget)
+  );
+
   if (!rewrite && fixes.length === 0) return null;
 
-  // Legacy fallback when rewrite is missing
-  if (!rewrite) {
+  // Legacy fallback when rewrite is missing or empty while fixes exist
+  if (!rewrite || (!hasRewriteContent && fixes.length > 0)) {
     const isAssetFormat = adFormat === "single_image" || adFormat === "carousel" || adFormat === "video";
     function handleApply(fix: FixSuggestion) {
       const key = fix.target + fix.issue;
@@ -431,6 +443,10 @@ export default function FixSuggestions({
           );
         })}
       </div>
+
+      {!hasRewriteContent && (
+        <p className="rewrite-warning-text">No rewrite details were generated for this run.</p>
+      )}
 
       {rewrite.needs_real_data.length > 0 && (
         <div className="not-fixed-card">

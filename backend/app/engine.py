@@ -175,7 +175,7 @@ class FixesResult(BaseModel):
 class RewriteLLMResult(BaseModel):
     revised_ad_copy: str | None = None
     revised_landing_copy: str | None = None
-    changelog: list[ChangelogEntry] = Field(default_factory=list)
+    changelog: list[ChangelogEntry]
     preserved: list[str] = Field(default_factory=list)
     needs_real_data: list[str] = Field(default_factory=list)
 
@@ -370,7 +370,7 @@ def _call_json_fallback(sys_prompt: str, user: Any, schema: dict, max_tokens: in
             {"role": "user", "content": _to_groq_user_content(user)},
         ],
         "response_format": {"type": "json_object"},
-        "max_tokens": min(max_tokens, 700),
+        "max_tokens": max_tokens,
         "temperature": 0.2,
     }
     if "qwen3" in CAMPAIGNCRASH_MODEL.lower():
@@ -395,7 +395,7 @@ def _call_tool(
 
     kwargs: dict[str, Any] = {
         "model": CAMPAIGNCRASH_MODEL,
-        "max_tokens": min(max_tokens, 700),
+        "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user_msg},
@@ -1746,10 +1746,26 @@ def suggest_fixes(
             landing_page=campaign.landing_page or "(No landing page)",
             shorten_instruction=shorten_instruction,
         )
-        data = _call_tool(prompts.FIX_SYSTEM, user, RewriteLLMResult.model_json_schema(), "rewrite_result", max_tokens=700)
+        data = _call_tool(prompts.FIX_SYSTEM, user, RewriteLLMResult.model_json_schema(), "rewrite_result", max_tokens=1600)
         return RewriteLLMResult(**data)
 
-    raw = _call_rewrite()
+    def _is_incomplete_rewrite(candidate: RewriteLLMResult) -> bool:
+        if mode == "text_rewrite" and not (candidate.revised_ad_copy or "").strip():
+            return True
+        return len(candidate.changelog) == 0
+
+    try:
+        raw = _call_rewrite()
+    except ValueError:
+        raw = _call_rewrite(
+            "\nIMPORTANT: You MUST include a non-empty changelog array and (for text_rewrite) a non-empty revised_ad_copy."
+        )
+
+    if _is_incomplete_rewrite(raw):
+        raw = _call_rewrite(
+            "\nIMPORTANT: Previous response was incomplete. You MUST provide a non-empty revised_ad_copy (for text_rewrite) and at least one changelog entry."
+        )
+
     rewrite = _validate_rewrite_result(raw, campaign, mode, original_words, brief, strengths)
     if rewrite.over_budget and mode == "text_rewrite":
         max_allowed = max(int(original_words * 1.15), original_words + 5)
@@ -1757,6 +1773,9 @@ def suggest_fixes(
             f"\nIMPORTANT: Previous draft was {rewrite.budget.revised_words} words. Shorten revised_ad_copy to <= {max_allowed} words while preserving strengths."
         )
         rewrite = _validate_rewrite_result(raw_retry, campaign, mode, original_words, brief, strengths)
+
+    if not rewrite.changelog and not (rewrite.revised_ad_copy or "").strip():
+        return [], None
 
     return _derive_legacy_fixes(rewrite, issues), rewrite
 
