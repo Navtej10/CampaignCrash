@@ -1,73 +1,27 @@
 # CampaignCrash
 
-Crash-test your marketing campaign before you spend money on it.
+**Crash-test your marketing campaign before you spend money on it.**
 
-CampaignCrash simulates how different audience personas (student, parent,
-professional, price-sensitive buyer, first-time customer, existing customer)
-read your ad + landing page, then clusters their reactions into named
-confusion points, scores the campaign on a few dimensions with reasons
-attached to each score, and proposes targeted fixes.
+CampaignCrash is a pre-launch campaign evaluation tool that simulates how diverse audience personas—such as target buyers, skeptical contrast readers, and off-target viewers—react to your advertisement and landing page together. Instead of relying on guesswork or waiting for live ad spend to reveal weak messaging, you can uncover blind spots, friction, and missed expectations before going live.
 
-## Structure
+## What It Does
 
-```
-campaigncrash/
-  backend/     FastAPI service — persona simulation, clustering, scoring
-  frontend/    React + Vite + TypeScript UI
-```
+- **Simulates Real Audience Reactions:** Generates realistic personas tailored to your target audience, platform, and ad format—including text copy, CTA banners, single images, carousels, videos, search ads, emails, and audio scripts—and captures how each one reads your message.
+- **Pinpoints Confusion & Friction:** Clusters recurring questions, doubts, and misunderstandings across personas into named confusion points so you can see exactly where people get lost or lose trust.
+- **Highlights Audience Disagreements:** Surfaces where different segments react oppositely rather than averaging feedback into a generic score, helping you understand trade-offs across buyer types.
+- **Spots Ad-to-Landing Mismatches:** Checks your ad against your landing page (text or screenshot) to catch conflicting promises, missing details, or broken expectations.
+- **Scores with Clear Reasoning:** Evaluates your campaign across key dimensions with concrete, reaction-backed explanations—never a bare number without context.
+- **Suggests Targeted Fixes & Re-Tests:** Recommends specific edits to improve clarity and conversion, then lets you re-test revised copy against the same audience set to measure before-and-after impact.
 
-## Quick start
+## How It Helps
 
-### Backend
+- **Save Ad Budget:** Catch unclear offers, weak calls to action, and credibility gaps before paying for impressions and clicks.
+- **Sharpen Messaging Faster:** Move from vague "something feels off" feedback to specific, actionable changes backed by how different readers actually interpret your copy.
+- **Align Ad and Landing Experience:** Ensure the promise that earns the click is immediately reinforced when visitors arrive on your page.
+- **Validate Revisions Objective-First:** Compare updated drafts apples-to-apples against the same simulated audience to confirm improvements actually land.
 
-```bash
-cd backend
-python -m venv venv && source venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env   # add ANTHROPIC_API_KEY, or leave blank to use mock mode
-uvicorn app.main:app --reload --port 8000
-```
+## Tech Stack
 
-Without an API key set, the engine runs in **mock mode**: it returns
-realistic-looking canned personas and scores so you can build and demo the
-frontend before wiring up a real model. Flip it on for real by setting
-`ANTHROPIC_API_KEY` in `.env`.
-
-### Frontend
-
-```bash
-cd frontend
-npm install
-npm run dev
-```
-
-Open http://localhost:5173. The dev server proxies `/api` to
-`http://localhost:8000`.
-
-## Design decisions baked into this scaffold
-
-- **Scores always carry a reason.** `DimensionScore` in `models.py` requires
-  a `reason` string pulled from persona reactions — there's no bare number
-  anywhere in the schema. Don't add one.
-- **Disagreement is a first-class field**, not something averaged away. See
-  `DisagreementPoint` and the `DisagreementPanel` component.
-- **Separate, modular pipeline stages:** `generate_personas` → `generate_reactions` →
-  parallel (`cluster_confusion` + `identify_strengths`) → deterministic `compute_headline_metrics`
-  + anchored `score_dimensions` (low temperature) → `suggest_fixes`.
-- **Platform vs. Format separation:** `CampaignInput.platform` supplies uniform
-  `PLATFORM_CONTEXT` to every persona rather than per-persona platform notes.
-- **Apples-to-apples re-testing via `run_id` store:** Every run is assigned a
-  `run_id` and stored in an in-memory TTL store (`_RUN_STORE` in `engine.py`)
-  with its generated persona roster and results. `POST /api/crash-test/retest`
-  re-runs evaluation on revised copy using the exact same persona set and
-  computes before/after score, headline, and cluster deltas.
-- **No live URL fetching.** Landing page content is pasted as text or uploaded
-  as a screenshot. Don't add a scraper unless you have real spare time.
-
-## Next build steps (not yet done)
-
-- Wire real prompts in `backend/app/prompts.py` — the current ones are
-  starting points, not tuned.
-- Add streaming so persona reactions appear one at a time in the UI instead
-  of waiting for the whole batch.
-- Add a screenshot-upload path for the landing page instead of text-only.
+- **Backend:** Python, FastAPI, Pydantic
+- **AI / LLM:** Anthropic, Groq
+- **Frontend:** React, TypeScript, Vite
