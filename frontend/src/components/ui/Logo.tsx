@@ -17,22 +17,20 @@ export function Logo({ size = "sm", showIcon = true, className = "", ...rest }: 
           fill="none"
           aria-hidden="true"
         >
-          <rect
-            x="2"
-            y="2"
-            width="20"
-            height="20"
-            rx="5"
+          <circle
+            cx="12"
+            cy="12"
+            r="7.5"
             stroke="currentColor"
-            strokeWidth="2"
+            strokeWidth="1.9"
           />
           <path
-            d="M6.5 18L11.2 12.6L9.2 10.6L17.5 6"
+            d="M12 1.8V6.2M12 17.8V22.2M1.8 12H6.2M17.8 12H22.2"
             stroke="currentColor"
-            strokeWidth="2"
+            strokeWidth="1.9"
             strokeLinecap="round"
-            strokeLinejoin="round"
           />
+          <circle cx="12" cy="12" r="2.6" fill="currentColor" />
         </svg>
       )}
       <span>CampaignCrash</span>

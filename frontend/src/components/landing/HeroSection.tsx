@@ -1,26 +1,26 @@
 import { PRODUCT_FACTS } from "../../data/finleyDemo";
-import { Button, Marquee } from "../ui";
-import { HeroScene } from "./HeroScene";
 
 interface HeroSectionProps {
   imageSrc?: string;
 }
 
-export function HeroSection({ imageSrc }: HeroSectionProps) {
+export function HeroSection({ imageSrc = "/hero-illustration.jpg" }: HeroSectionProps) {
   function scrollToExamples() {
     document.getElementById("examples")?.scrollIntoView({ behavior: "smooth" });
   }
 
   return (
     <section className="cc-hero" aria-label="Introduction">
-      <HeroScene imageSrc={imageSrc} />
-
       <div className="cc-container cc-hero__inner">
-        <div className="cc-hero__top">
-          <div>
-            <h1 className="cc-headline-two-tone cc-hero__headline">
-              <span className="cc-headline-two-tone__muted">Your ad has a flaw.</span>
-              <span className="cc-headline-two-tone__ink">Find it before you pay for it.</span>
+        <div className="cc-hero__grid">
+          <div className="cc-hero__copy">
+            <h1 className="cc-hero__headline">
+              <span className="cc-hero__headline-dark">Your ad has a flaw.</span>
+              <span className="cc-hero__headline-green">
+                Find it before you
+                <br />
+                pay for it.
+              </span>
             </h1>
 
             <p className="cc-hero__sub">
@@ -29,9 +29,19 @@ export function HeroSection({ imageSrc }: HeroSectionProps) {
             </p>
 
             <div className="cc-hero__actions">
-              <Button href="#/app" variant="dark">
-                Run a test
-              </Button>
+              <a href="#/app" className="cc-lime-btn cc-lime-btn--hero">
+                <span>Run a free test</span>
+                <svg width="14" height="14" viewBox="0 0 14 14" fill="none" aria-hidden="true">
+                  <path
+                    d="M3.5 10.5L10.5 3.5M10.5 3.5H5M10.5 3.5V9"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
+              </a>
+
               <a
                 href="#examples"
                 className="cc-hero__secondary-link"
@@ -40,26 +50,38 @@ export function HeroSection({ imageSrc }: HeroSectionProps) {
                   scrollToExamples();
                 }}
               >
-                See an example report
+                View example report
               </a>
             </div>
+
+            <p className="cc-hero__facts">
+              <span>{PRODUCT_FACTS.personasPerTest} Simulated Personas</span>
+              <span className="cc-hero__facts-dot" aria-hidden="true">•</span>
+              <span>{PRODUCT_FACTS.adFormats.length} Ad Formats</span>
+              <span className="cc-hero__facts-dot" aria-hidden="true">•</span>
+              <span>Uncovering Blind Spots</span>
+            </p>
+          </div>
+
+          <div className="cc-hero__visual">
+            <img
+              src={imageSrc}
+              alt="3D browser showing a mock ad under crash test surrounded by simulated personas and feedback bubbles"
+              className="cc-hero__illustration"
+            />
           </div>
         </div>
+      </div>
 
-        <div className="cc-hero__bottom">
-          <p className="cc-hero__facts">
-            {PRODUCT_FACTS.personasPerTest} simulated personas read every test.{" "}
-            {PRODUCT_FACTS.scoredDimensions} scored dimensions.{" "}
-            {PRODUCT_FACTS.adFormats.length} ad formats.
-          </p>
-
-          <Marquee durationSeconds={30} ariaLabel="Supported ad formats">
+      <div id="formats" className="cc-hero__formats-bar">
+        <div className="cc-container">
+          <ul className="cc-hero__formats-list" aria-label="Supported ad formats">
             {PRODUCT_FACTS.adFormats.map((fmt) => (
-              <span key={fmt} className="cc-format-chip">
-                {fmt}
-              </span>
+              <li key={fmt}>
+                <span className="cc-format-chip">{fmt}</span>
+              </li>
             ))}
-          </Marquee>
+          </ul>
         </div>
       </div>
     </section>
