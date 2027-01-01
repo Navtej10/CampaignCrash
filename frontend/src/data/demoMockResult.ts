@@ -512,40 +512,55 @@ export const DEMO_MOCK_RESULT: CrashTestResult = {
     },
   ],
   headline_metrics: {
-    total_personas: 10,
+    total_personas: 6,
     stop_count: 4,
     continue_count: 2,
-    stop_rate: 0.4,
-    continue_rate: 0.2,
-    trust_distribution: { low: 7, medium: 3, high: 0 },
-    stop_summary: "4 of 10 personas stopped (4 of 6 target audience personas); the inflation hook and $50 bonus drew initial attention.",
-    continue_summary: "Only 2 of 10 personas would continue to install and fund due to missing fees, custody details, and bonus terms.",
+    stop_rate: 0.67,
+    continue_rate: 0.33,
+    trust_distribution: { low: 3, medium: 3, high: 0 },
+    stop_summary: "4 of 6 target audience personas would stop",
+    continue_summary: "2 of 6 target audience personas would continue",
   },
   scores: [
     {
-      dimension: "Clarity",
+      dimension: "Message Clarity",
       score: 5,
       reason: "The inflation hook is clear, but how Finley actually invests and what it costs are left vague.",
     },
     {
-      dimension: "Trust & Credibility",
-      score: 4,
-      reason: "Unsubstantiated AI claims, missing SIPC/custody info, and hidden bonus terms erode confidence.",
+      dimension: "Value Proposition",
+      score: 5,
+      reason: "Beating inflation appeals to savers, though 'AI algorithms' feels generic without explaining the portfolio.",
     },
     {
-      dimension: "Hook / Stop Power",
+      dimension: "Freedom from confusion",
+      score: 4,
+      reason: "Missing pricing, minimum deposit, and unexplained bonus terms caused multiple high-severity flags.",
+    },
+    {
+      dimension: "Accessibility",
+      score: 6,
+      reason: "60-second signup is approachable, though 'institutional-grade AI' feels opaque to first-time investors.",
+    },
+    {
+      dimension: "Claim Evidence",
+      score: 3,
+      reason: "Unverified '50,000+ smart investors' and 'zero effort' claims triggered skeptic pushback.",
+    },
+    {
+      dimension: "Attention",
       score: 6,
       reason: "4 of 6 target audience personas paused on the inflation opener, though contrast personas scrolled past.",
     },
     {
-      dimension: "Landing Page Alignment",
-      score: 4,
-      reason: "The landing page is too thin and defers the ad's '$50 bonus' promise to unspecified 'Terms apply'.",
-    },
-    {
-      dimension: "CTA & Next Step",
+      dimension: "Objective Fit",
       score: 5,
       reason: "Action is clear ('Download now'), but users hesitate to fund without knowing minimums or previewing a portfolio.",
+    },
+    {
+      dimension: "Trust",
+      score: 4,
+      reason: "Unsubstantiated AI claims, missing fee details, and hidden bonus terms keep trust low (4/10).",
     },
   ],
   issues: [
@@ -580,9 +595,9 @@ export const DEMO_MOCK_RESULT: CrashTestResult = {
   rewrite: {
     mode: "text_rewrite",
     revised_ad_copy:
-      "Stop letting inflation eat your paycheck. Finley automatically rebalances low-cost index ETFs for [advisory fee, e.g. 0.25%/yr] — SIPC-insured up to $500K, withdraw anytime. Preview your starter portfolio in 60 seconds and get a $50 bonus when you fund [$100+] for [30 days].",
+      "Stop letting inflation eat your paycheck. Finley automatically rebalances low-cost index ETFs for [advisory fee, e.g. 0.25%/yr] — [$100 minimum], withdraw anytime. Preview your starter portfolio in 60 seconds and get a $50 bonus when you fund [$100+] for [30 days].",
     revised_landing_copy:
-      "Welcome to Finley — Transparent Automated Portfolios.\n\nPreview your target ETF mix in 60 seconds before linking a bank account. [0.25% flat annual fee], [$100 minimum] to fund, assets held at an SIPC-member custodian (up to $500,000). Fund [$100+] within 14 days to receive your $50 bonus (held 30 days). Investing involves risk.",
+      "Welcome to Finley — Transparent Automated Portfolios.\n\nPreview your target ETF mix in 60 seconds before linking a bank account. [0.25% flat annual fee], [$100 minimum] to fund, withdraw anytime with no lock-in. Fund [$100+] within 14 days to receive your $50 bonus (held 30 days). Investing involves risk.",
     changelog: [
       {
         issue_id: "iss-3",
@@ -591,8 +606,8 @@ export const DEMO_MOCK_RESULT: CrashTestResult = {
         before:
           "Finley uses institutional-grade AI algorithms to auto-optimize your portfolio 24/7 with zero effort. Join 50,000+ smart investors building generational wealth today.",
         after:
-          "Finley automatically rebalances low-cost index ETFs for [advisory fee, e.g. 0.25%/yr] — SIPC-insured up to $500K, withdraw anytime.",
-        why: "Replaces vague AI hype and unverified user counts with concrete mechanics, fee transparency, and custody reassurance.",
+          "Finley automatically rebalances low-cost index ETFs for [advisory fee, e.g. 0.25%/yr] — [$100 minimum], withdraw anytime.",
+        why: "Replaces vague AI hype and unverified user counts with concrete mechanics, fee transparency, and withdrawal terms.",
         expected_effect: "Reduces skepticism among analytical and fee-sensitive young professionals.",
         effort: "low",
         unverified: true,
@@ -616,8 +631,8 @@ export const DEMO_MOCK_RESULT: CrashTestResult = {
         before:
           "Sign up in 60 seconds and let our proprietary smart engine do the rest. No finance degree required. Terms apply to promotional bonus. Investing involves risk.",
         after:
-          "Preview your target ETF mix in 60 seconds before linking a bank account. [0.25% flat annual fee], [$100 minimum] to fund, assets held at an SIPC-member custodian (up to $500,000). Fund [$100+] within 14 days to receive your $50 bonus (held 30 days). Investing involves risk.",
-        why: "Answers fee, minimum deposit, custody, and bonus qualification questions directly on the landing page.",
+          "Preview your target ETF mix in 60 seconds before linking a bank account. [0.25% flat annual fee], [$100 minimum] to fund, withdraw anytime with no lock-in. Fund [$100+] within 14 days to receive your $50 bonus (held 30 days). Investing involves risk.",
+        why: "Answers fee, minimum deposit, withdrawal, and bonus qualification questions directly on the landing page.",
         expected_effect: "Eliminates the ad-vs-landing-page trust gap.",
         effort: "medium",
         unverified: true,
@@ -631,7 +646,7 @@ export const DEMO_MOCK_RESULT: CrashTestResult = {
     needs_real_data: [
       "Exact annual advisory fee or monthly subscription price",
       "Minimum deposit and holding period to qualify for the $50 bonus",
-      "Custodian name and SIPC coverage limit",
+      "Custodian name and withdrawal terms",
     ],
     budget: { original_words: 37, revised_words: 43 },
     over_budget: false,
@@ -647,10 +662,10 @@ export const DEMO_MOCK_RESULT: CrashTestResult = {
     },
     {
       target: "Landing page",
-      issue: "Missing custody, minimum deposit, and bonus qualification terms",
-      suggestion: "State the minimum deposit, SIPC custody protection, and exact $50 bonus qualification rules above the fold.",
+      issue: "Missing fee, minimum deposit, and bonus qualification terms",
+      suggestion: "State the minimum deposit, withdrawal terms, and exact $50 bonus qualification rules above the fold.",
       rationale: "Saying only 'Terms apply' causes bonus-motivated users to assume a high deposit requirement.",
-      needs_real_data: ["Minimum deposit amount", "Bonus holding period", "Custodian SIPC details"],
+      needs_real_data: ["Minimum deposit amount", "Bonus holding period", "Custodian & withdrawal terms"],
     },
     {
       target: "Ad CTA",
@@ -660,7 +675,7 @@ export const DEMO_MOCK_RESULT: CrashTestResult = {
     },
   ],
   summary:
-    "The inflation opener stops 4 of 6 target audience personas, but only 2 of 10 total personas would continue to install and fund. Unsubstantiated AI claims, missing fee and SIPC custody details, and vague '$50 bonus' terms trigger strong skepticism on both the ad and landing page.",
+    "The inflation opener stops 4 of 6 target audience personas, but only 2 of 6 target audience personas would continue to install and fund. Unsubstantiated AI claims, missing fee and minimum deposit details, and vague '$50 bonus' terms trigger strong skepticism on both the ad and landing page.",
   age_group_breakdown: [
     {
       age_band: "24-29",

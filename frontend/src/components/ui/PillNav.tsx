@@ -7,9 +7,9 @@ export interface NavLinkItem {
 }
 
 const LANDING_NAV_LINKS: NavLinkItem[] = [
-  { label: "How It Works", sectionId: "how-it-works" },
-  { label: "Personas", sectionId: "personas" },
-  { label: "Formats", sectionId: "formats" },
+  { label: "How it works", sectionId: "how-it-works" },
+  { label: "Example reports", sectionId: "examples" },
+  { label: "FAQ", sectionId: "faq" },
 ];
 
 interface PillNavProps {

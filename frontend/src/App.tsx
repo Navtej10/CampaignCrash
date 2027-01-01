@@ -15,8 +15,13 @@ import PersonasTab from "./components/PersonasTab";
 import ResultsTabs, { type ResultsTabId, type ResultsTabItem } from "./components/ResultsTabs";
 import UploadForm from "./components/UploadForm";
 import { BentoSection } from "./components/landing/BentoSection";
+import { CtaFooterSection } from "./components/landing/CtaFooterSection";
 import { ExampleReportsSection } from "./components/landing/ExampleReportsSection";
+import { FaqSection } from "./components/landing/FaqSection";
 import { HeroSection } from "./components/landing/HeroSection";
+import { HowItWorksSection } from "./components/landing/HowItWorksSection";
+import { LimitationsSection } from "./components/landing/LimitationsSection";
+import { WhatYouGetSection } from "./components/landing/WhatYouGetSection";
 import { PillNav } from "./components/ui";
 import { DEMO_MOCK_RESULT } from "./data/demoMockResult";
 import type {
@@ -593,9 +598,14 @@ export default function App() {
         <PillNav onNavigateSection={handleNavigateSection} />
         <main id="main-content" className="cc-landing">
           <HeroSection />
+          <HowItWorksSection />
           <BentoSection />
           <ExampleReportsSection onLoadExample={handleOpenExampleCampaign} />
+          <WhatYouGetSection />
+          <LimitationsSection />
+          <FaqSection />
         </main>
+        <CtaFooterSection />
       </div>
     );
   }

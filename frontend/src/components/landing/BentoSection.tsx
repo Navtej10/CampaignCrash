@@ -1,24 +1,41 @@
-import { FINLEY_BENTO_QUOTE, PRODUCT_FACTS } from "../../data/finleyDemo";
+import { FINLEY_BENTO_QUOTE, PRODUCT_FACTS, SCORED_DIMENSIONS } from "../../data/finleyDemo";
 import { CountUp, Reveal } from "../ui";
 
-const AVATAR_SPECS = [
-  { initials: "MR", bg: "#3B7DDD" },
-  { initials: "AK", bg: "#EB7A30" },
-  { initials: "JL", bg: "#5AA469" },
-  { initials: "PS", bg: "#7C5CE0" },
-  { initials: "TN", bg: "#EA5C7A" },
-  { initials: "CS", bg: "#232527" },
-];
+const MIX_GROUPS = [
+  {
+    label: "6 Audience",
+    avatars: [
+      { initials: "ML", bg: "#3B7DDD", title: "Audience buyer 1" },
+      { initials: "DB", bg: "#EB7A30", title: "Audience buyer 2" },
+      { initials: "PN", bg: "#5AA469", title: "Audience buyer 3" },
+      { initials: "JA", bg: "#7C5CE0", title: "Audience buyer 4" },
+      { initials: "HK", bg: "#EA5C7A", title: "Audience buyer 5" },
+      { initials: "SP", bg: "#2B7A78", title: "Audience buyer 6" },
+    ],
+  },
+  {
+    label: "3 Contrast",
+    avatars: [
+      { initials: "CS", bg: "#232527", title: "Claim skeptic" },
+      { initials: "CL", bg: "#4E555B", title: "Competitor loyalist" },
+      { initials: "LL", bg: "#6F746E", title: "Language & local-trust lens" },
+    ],
+  },
+  {
+    label: "1 Off-target",
+    avatars: [{ initials: "OT", bg: "#A4633A", title: "Off-target reader" }],
+  },
+] as const;
 
 export function BentoSection() {
   return (
-    <section id="how-it-works" className="cc-section" aria-label="The simulation engine">
-      <div id="personas" className="cc-container">
+    <section id="panel" className="cc-section" aria-label="The simulation panel">
+      <div className="cc-container">
         <div className="cc-section-header">
           <h2 className="cc-section-heading">
-            Simulated by real buyer personas.
+            Read by simulated buyers.
             <br />
-            Scored on real dimensions.
+            Scored on eight dimensions.
           </h2>
         </div>
 
@@ -35,7 +52,7 @@ export function BentoSection() {
                   <span className="cc-bento__lime-dot" aria-hidden="true" />
                 </div>
                 <p className="cc-bento__lead cc-bento__lead--dark">
-                  Simulated people read every campaign.
+                  Simulated people read every campaign independently.
                 </p>
               </div>
 
@@ -50,17 +67,25 @@ export function BentoSection() {
 
           <Reveal className="cc-bento__b" delayMs={60}>
             <div className="cc-bento-card cc-bento-card--light">
-              <div className="cc-bento-bar">// 02 MIX</div>
+              <div className="cc-bento-bar">// 02 MIX (6 · 3 · 1)</div>
 
-              <div className="cc-avatar-stack" aria-hidden="true">
-                {AVATAR_SPECS.map((av) => (
-                  <span
-                    key={av.initials}
-                    className="cc-avatar"
-                    style={{ backgroundColor: av.bg }}
-                  >
-                    {av.initials}
-                  </span>
+              <div className="cc-avatar-groups" aria-label="10 personas grouped as 6 audience, 3 contrast, 1 off-target">
+                {MIX_GROUPS.map((group) => (
+                  <div key={group.label} className="cc-avatar-group">
+                    <div className="cc-avatar-stack" aria-hidden="true">
+                      {group.avatars.map((av) => (
+                        <span
+                          key={av.initials}
+                          className="cc-avatar"
+                          style={{ backgroundColor: av.bg }}
+                          title={av.title}
+                        >
+                          {av.initials}
+                        </span>
+                      ))}
+                    </div>
+                    <span className="cc-avatar-group__label">{group.label}</span>
+                  </div>
                 ))}
               </div>
 
@@ -86,20 +111,20 @@ export function BentoSection() {
             <div className="cc-bento-card cc-bento-card--light cc-bento-card--rubric">
               <div className="cc-bento-bar">// 03 RUBRIC</div>
 
-              <div className="cc-bento__rubric-foot">
-                <div>
-                  <div className="cc-bento__big-num">
-                    <CountUp value={PRODUCT_FACTS.scoredDimensions} />
-                  </div>
-                  <p className="cc-bento__sub">Scored dimensions</p>
+              <div className="cc-bento__rubric-head">
+                <div className="cc-bento__big-num">
+                  <CountUp value={PRODUCT_FACTS.scoredDimensions} />
                 </div>
-                <img
-                  src="/bento-checklist.jpg"
-                  alt=""
-                  aria-hidden="true"
-                  className="cc-bento__sticker-img cc-bento__sticker-img--rubric"
-                />
+                <p className="cc-bento__sub">Scored dimensions</p>
               </div>
+
+              <ul className="cc-dimension-list" aria-label="Eight scored dimensions">
+                {SCORED_DIMENSIONS.map((dim) => (
+                  <li key={dim} className="cc-dimension-chip">
+                    {dim}
+                  </li>
+                ))}
+              </ul>
             </div>
           </Reveal>
 
@@ -107,7 +132,7 @@ export function BentoSection() {
             <div className="cc-bento-card cc-bento-card--light">
               <div className="cc-bento__quote-head">
                 <span className="cc-bento-pill">{FINLEY_BENTO_QUOTE.tag}</span>
-                <span className="cc-mono cc-bento__demo-label">FINLEY V1 DEMO</span>
+                <span className="cc-mono cc-bento__demo-label">FINLEY (FICTIONAL) V1 DEMO</span>
               </div>
 
               <blockquote className="cc-bento__quote">
